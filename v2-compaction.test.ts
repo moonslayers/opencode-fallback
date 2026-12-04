@@ -350,6 +350,43 @@ describe("v2 compaction fallback", () => {
 		await expect(run).rejects.toBeDefined()
 	})
 
+	test("preserves attachment class instances while isolating the saved request data", async () => {
+		class AttachmentAsset {
+			#kind = "image"
+			kind() { return this.#kind }
+		}
+		const asset = new AttachmentAsset()
+		const gate = defer()
+		const f = fixture({ reply: () => ({ hang: true }), createGate: gate.promise })
+		const installed = await f.setHandle()
+		const event = f.parentEvent({
+			messages: [{
+				role: "user",
+				id: "u1",
+				content: [
+					{ type: "text", text: "original" },
+					{ type: "media", media: asset },
+				],
+			}],
+		})
+		const run = f.compaction(event)
+		await tick()
+		// The snapshot is synchronous; later host mutations must not reach the child.
+		;(event.messages as any[])[0].content[0].text = "host mutation"
+		gate.resolve()
+		await tick()
+
+		expect(f.requests).toHaveLength(1)
+		const requestMessage = f.requests[0].messages[0]
+		expect(requestMessage.content[0].text).toBe("original")
+		expect(requestMessage.content[1].media).toBe(asset)
+		expect(requestMessage.content[1].media).toBeInstanceOf(AttachmentAsset)
+		expect(requestMessage.content[1].media.kind()).toBe("image")
+
+		installed.cancel("parent")
+		await expect(run).rejects.toBeDefined()
+	})
+
 	test("keeps the saved final user message and appends the summary instruction after it", async () => {
 		const f = fixture({ reply: () => ({ hang: true }) })
 		const installed = await f.setHandle()

@@ -141,6 +141,36 @@ type AttemptOutcome =
 
 const noop = () => {}
 
+/**
+ * Clone request data without stripping class prototypes such as Media.Asset.
+ * Plain objects and arrays are copied so child/host mutations stay isolated;
+ * class instances are treated as opaque values and retain their identity.
+ */
+function clonePreservingInstances<T>(value: T, seen = new WeakMap<object, unknown>()): T {
+	if (value === null || typeof value !== "object") return value
+	const object = value as object
+	if (seen.has(object)) return seen.get(object) as T
+	if (Array.isArray(value)) {
+		const copy: unknown[] = new Array(value.length)
+		seen.set(object, copy)
+		for (let index = 0; index < value.length; index++) {
+			if (Object.hasOwn(value, index)) copy[index] = clonePreservingInstances(value[index], seen)
+		}
+		return copy as T
+	}
+	const prototype = Object.getPrototypeOf(value)
+	if (prototype !== Object.prototype && prototype !== null) return value
+	const copy = Object.create(prototype) as Record<PropertyKey, unknown>
+	seen.set(object, copy)
+	for (const key of Reflect.ownKeys(value)) {
+		const descriptor = Object.getOwnPropertyDescriptor(value, key)
+		if (!descriptor) continue
+		if ("value" in descriptor) descriptor.value = clonePreservingInstances(descriptor.value, seen)
+		Object.defineProperty(copy, key, descriptor)
+	}
+	return copy as T
+}
+
 function modelName(model: ModelRef): string {
 	return `${model.providerID}/${model.id}${model.variant && model.variant !== "default" ? `#${model.variant}` : ""}`
 }
@@ -434,7 +464,8 @@ export async function installV2CompactionFallback(
 		if (disposed || event.result || options.streamHealthy?.() === false) return
 		options.clearMainTimer?.(event.sessionID)
 		// Snapshot before any await so later host mutations cannot reach the child.
-		const snapshot = structuredClone({ system: event.system, messages: event.messages, options: event.options })
+		// Preserve class instances (for example Media.Asset) while copying mutable request data.
+		const snapshot = clonePreservingInstances({ system: event.system, messages: event.messages, options: event.options })
 		// A superseded run is a real parent cancellation for its own compaction, so it rejects.
 		const previous = runs.get(event.sessionID)
 		if (previous) cancelRun(previous, "hard")
@@ -460,7 +491,7 @@ export async function installV2CompactionFallback(
 		const record = children.get(event.sessionID)
 		if (!record) return
 		// Children get the saved history (system, messages, options) with tools removed. Clone per request.
-		const copy = structuredClone(record.snapshot)
+		const copy = clonePreservingInstances(record.snapshot)
 		event.system = copy.system as typeof event.system
 		const messages = copy.messages as typeof event.messages
 		// The snapshot is older history only. Its final message may be a real user turn, so the
