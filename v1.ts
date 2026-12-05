@@ -98,6 +98,7 @@ export default async function OpenCodeFallbackPlugin(
 				configOverrides?.foreground_task_fallback ??
 				fileConfig?.foreground_task_fallback ??
 				DEFAULT_CONFIG.foreground_task_fallback,
+			// V2-only: accepted for the shared config shape; v1 keeps legacy compaction fallback.
 			compaction_fallback:
 				configOverrides?.compaction_fallback ??
 				fileConfig?.compaction_fallback ??
