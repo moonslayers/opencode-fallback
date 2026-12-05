@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { Media, Message } from "@opencode/ai"
 import type { Plugin } from "@opencode/plugin"
 import type { SessionHooks } from "@opencode/plugin/promise/session"
 import { DEFAULT_CONFIG } from "./constants"
@@ -230,8 +231,9 @@ describe("v2 compaction fallback", () => {
 		await f.setHandle()
 		const event = f.parentEvent()
 		await f.compaction(event)
+		// A child with a parent reports back when it finishes, which wakes the parent for another turn.
+		expect(f.created[0].parentID).toBeUndefined()
 		expect(f.created[0]).toMatchObject({
-			parentID: "parent",
 			agent: "build",
 			model: { id: "primary", providerID: "provider" },
 			permissions: DENY_ALL,
@@ -345,6 +347,107 @@ describe("v2 compaction fallback", () => {
 		await f.context(parent)
 		expect(parent.tools).toEqual({ bash: {} })
 		expect(parent.messages).toEqual([])
+		installed.cancel("parent")
+		await expect(run).rejects.toBeDefined()
+	})
+
+	test("shares unknown class instances instead of breaking private slots", async () => {
+		class OpaqueAsset {
+			#kind = "image"
+			kind() { return this.#kind }
+		}
+		class SelfJSON {
+			toJSON() { return this }
+		}
+		const asset = new OpaqueAsset()
+		const selfJSON = new SelfJSON()
+		const message = {
+			role: "user",
+			content: [
+				{ type: "media", media: asset },
+				{ type: "text", text: "original", metadata: { selfJSON } },
+			],
+		}
+		const f = fixture({ reply: () => ({ hang: true }) })
+		const installed = await f.setHandle()
+		const event = f.parentEvent({ messages: [message] })
+		const run = f.compaction(event)
+		await tick()
+
+		expect(f.requests).toHaveLength(1)
+		const requestMessage = f.requests[0].messages[0]
+		expect(requestMessage.content[0].media).toBe(asset)
+		expect(requestMessage.content[0].media.kind()).toBe("image")
+		expect(requestMessage.content[1].metadata.selfJSON).toBe(selfJSON)
+
+		installed.cancel("parent")
+		await expect(run).rejects.toBeDefined()
+	})
+
+	test("clones real OpenCode Message and Media.Asset instances", async () => {
+		const asset = Media.url("https://example.com/image.png", {
+			mediaType: "image/png",
+			headers: { authorization: "runtime-only" },
+		})
+		const message = Message.user([Message.text("original"), Message.media(asset)])
+		const gate = defer()
+		const f = fixture({ reply: () => ({ hang: true }), createGate: gate.promise })
+		const installed = await f.setHandle()
+		const event = f.parentEvent({ messages: [message] })
+		const run = f.compaction(event)
+		await tick()
+		;(message.content[0] as { text: string }).text = "host mutation"
+		;(asset as { mediaType: string }).mediaType = "application/octet-stream"
+		gate.resolve()
+		await tick()
+
+		expect(f.requests).toHaveLength(1)
+		const requestMessage = f.requests[0].messages[0]
+		expect(requestMessage).toBeInstanceOf(Message)
+		expect(requestMessage.content[0].text).toBe("original")
+		const requestAsset = requestMessage.content[1].media
+		expect(requestAsset).toBeInstanceOf(Media.Asset)
+		expect(requestAsset.mediaType).toBe("image/png")
+		expect(requestAsset.headers).toEqual({ authorization: "runtime-only" })
+
+		installed.cancel("parent")
+		await expect(run).rejects.toBeDefined()
+	})
+
+	test("clones mutable built-ins and custom array properties in saved options", async () => {
+		const date = new Date("2020-01-01T00:00:00.000Z")
+		const map = new Map([["key", { value: "original" }]])
+		const set = new Set([{ value: "original" }])
+		const bytes = new Uint8Array([1, 2, 3])
+		const list = Object.assign([{ value: "original" }], { label: "original" })
+		const gate = defer()
+		const f = fixture({ reply: () => ({ hang: true }), createGate: gate.promise })
+		const installed = await f.setHandle()
+		const event = f.parentEvent({ options: { date, map, set, bytes, list } })
+		const run = f.compaction(event)
+		await tick()
+		date.setUTCFullYear(2024)
+		map.get("key")!.value = "host mutation"
+		;[...set][0].value = "host mutation"
+		bytes[0] = 9
+		list[0].value = "host mutation"
+		list.label = "host mutation"
+		gate.resolve()
+		await tick()
+
+		expect(f.requests).toHaveLength(1)
+		const options = f.requests[0].options
+		expect(options.date).not.toBe(date)
+		expect(options.date.toISOString()).toBe("2020-01-01T00:00:00.000Z")
+		expect(options.map).not.toBe(map)
+		expect(options.map.get("key")).toEqual({ value: "original" })
+		expect(options.set).not.toBe(set)
+		expect([...options.set]).toEqual([{ value: "original" }])
+		expect(options.bytes).not.toBe(bytes)
+		expect([...options.bytes]).toEqual([1, 2, 3])
+		expect(options.list[0]).toEqual({ value: "original" })
+		expect(options.list.label).toBe("original")
+
 		installed.cancel("parent")
 		await expect(run).rejects.toBeDefined()
 	})

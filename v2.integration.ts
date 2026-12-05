@@ -339,6 +339,7 @@ try {
 		fallback_models: ["mock-backup/backup", ...(hangingBackup ? ["mock-backup/backup2"] : [])],
 		timeout_seconds: cancelCompaction ? 30 : streamingToolInput ? 1 : hungPrimaryFlag || hangingBackup ? 3 : 10,
 		notify_on_fallback: notifications,
+		...(compaction ? { compaction_fallback: true } : {}),
 	}
 	const providerModels = Object.fromEntries(["primary", "backup", "backup2", "parent"].map((id) => [id, {
 		modelID: id,
@@ -542,12 +543,17 @@ try {
 		.filter((event) => event.type === "rpc.opencode-fallback.notification" && event.data?.sessionID === session.id)
 		.map((event) => event.data)
 	const childCount = async (): Promise<number> => {
-		const response = await api(`/session?${new URLSearchParams({ parentID: session.id, "location[directory]": project })}`, { signal: AbortSignal.timeout(10000) })
+		// Compaction children are intentionally parentless, so filter by their
+		// plugin metadata instead of parentID.
+		const response = await api(`/session?${new URLSearchParams({ "location[directory]": project })}`, { signal: AbortSignal.timeout(10000) })
 		assert.equal(response.status, 200, await response.clone().text())
 		const body = await response.json() as any
 		const items = Array.isArray(body) ? body : body.items ?? body.data
 		assert.ok(Array.isArray(items), `Session list did not return an array: ${JSON.stringify(body)}`)
-		return items.length
+		return items.filter((item: any) => {
+			const metadata = item.metadata ?? item.info?.metadata
+			return metadata?.compaction === true || item.title === "Compaction fallback"
+		}).length
 	}
 
 	if (notifications) {
@@ -683,6 +689,7 @@ try {
 
 		if (cancelCompaction) {
 			await waitUntil("compaction child to reach the primary provider", () => compactionModels().includes("primary") || undefined, 15000)
+			assert.ok(await childCount() > 0, "Compaction child should be visible as a top-level session while running")
 			const interruptResponse = await api(`/session/${session.id}/interrupt?resume=false`, { method: "POST", signal: AbortSignal.timeout(10000) })
 			assert.equal(interruptResponse.status, 200, await interruptResponse.clone().text())
 			const interrupted = await interruptResponse.json() as any

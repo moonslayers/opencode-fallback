@@ -72,8 +72,29 @@ type HttpRequestEvent = SessionHooks["http.request"]
 type RetryEvent = SessionHooks["retry"]
 type CompactionResult = NonNullable<CompactionEvent["result"]>
 
+export interface RequestClonePolicy {
+	/** Host Message instances are data classes and can be copied as shells. */
+	isMessage?: (value: object) => boolean
+	/** Media.Asset instances must be reconstructed to initialize private slots. */
+	isMediaAsset?: (value: object) => boolean
+}
+
+const defaultClonePolicy: RequestClonePolicy = {
+	isMessage: (value) => {
+		const name = (value as { constructor?: { name?: string } }).constructor?.name
+		return name === "Message" && "role" in value && "content" in value
+	},
+	isMediaAsset: (value) => {
+		const name = (value as { constructor?: { name?: string } }).constructor?.name
+		return name === "Asset" && "source" in value && "mediaType" in value &&
+			typeof (value as { toJSON?: unknown }).toJSON === "function"
+	},
+}
+
 export interface V2CompactionFallbackOptions {
 	config: Required<FallbackPluginConfig>
+	/** Explicit host-class policies; unknown class instances are shared by identity. */
+	clonePolicy?: RequestClonePolicy
 	/** Resolved fallback chain for the parent compaction's agent. */
 	chain: (agent: string) => Promise<string[]> | string[]
 	notify?: (input: FallbackNotifyInput) => Promise<void> | void
@@ -141,6 +162,160 @@ type AttemptOutcome =
 
 const noop = () => {}
 
+function copyOwnProperties(
+	source: object,
+	target: object,
+	seen: WeakMap<object, unknown>,
+	policy: RequestClonePolicy | undefined,
+	skip?: (key: PropertyKey) => boolean,
+) {
+	for (const key of Reflect.ownKeys(source)) {
+		if (skip?.(key)) continue
+		const existing = Object.getOwnPropertyDescriptor(target, key)
+		if (existing && !existing.configurable) continue
+		const descriptor = Object.getOwnPropertyDescriptor(source, key)
+		if (!descriptor) continue
+		if ("value" in descriptor) descriptor.value = clonePreservingInstances(descriptor.value, seen, policy)
+		Object.defineProperty(target, key, descriptor)
+	}
+}
+
+/**
+ * Clone request data without stripping class prototypes such as Media.Asset.
+ * Arrays, plain objects, and mutable built-ins are copied so child/host mutations
+ * stay isolated. Only explicitly recognized host classes are copied or
+ * reconstructed; unknown class instances are shared by identity so private slots
+ * and constructors are never invoked speculatively.
+ */
+function clonePreservingInstances<T>(
+	value: T,
+	seen = new WeakMap<object, unknown>(),
+	policy?: RequestClonePolicy,
+): T {
+	if (value === null || typeof value !== "object") return value
+	const object = value as object
+	if (seen.has(object)) return seen.get(object) as T
+
+	if (value instanceof Date) {
+		const copy = new Date(value.getTime())
+		seen.set(object, copy)
+		return copy as T
+	}
+	if (value instanceof RegExp) {
+		const copy = new RegExp(value.source, value.flags)
+		copy.lastIndex = value.lastIndex
+		seen.set(object, copy)
+		return copy as T
+	}
+	if (value instanceof Map) {
+		const copy = new Map()
+		seen.set(object, copy)
+		for (const [key, entry] of value) copy.set(clonePreservingInstances(key, seen, policy), clonePreservingInstances(entry, seen, policy))
+		return copy as T
+	}
+	if (value instanceof Set) {
+		const copy = new Set()
+		seen.set(object, copy)
+		for (const entry of value) copy.add(clonePreservingInstances(entry, seen, policy))
+		return copy as T
+	}
+	if (value instanceof ArrayBuffer) {
+		const copy = value.slice(0)
+		seen.set(object, copy)
+		return copy as T
+	}
+	if (typeof SharedArrayBuffer !== "undefined" && value instanceof SharedArrayBuffer) {
+		const copy = value.slice(0)
+		seen.set(object, copy)
+		return copy as T
+	}
+	if (ArrayBuffer.isView(value)) {
+		const buffer = clonePreservingInstances(value.buffer, seen, policy)
+		const copy = value instanceof DataView
+			? new DataView(buffer, value.byteOffset, value.byteLength)
+			: new (value.constructor as new (buffer: ArrayBufferLike, byteOffset: number, length: number) => ArrayBufferView)(
+				buffer,
+				value.byteOffset,
+				(value as unknown as { length: number }).length,
+			)
+		seen.set(object, copy)
+		return copy as T
+	}
+	if (value instanceof URL) {
+		const copy = new URL(value.href)
+		seen.set(object, copy)
+		return copy as T
+	}
+	if (value instanceof URLSearchParams) {
+		const copy = new URLSearchParams(value.toString())
+		seen.set(object, copy)
+		return copy as T
+	}
+	if (typeof Headers !== "undefined" && value instanceof Headers) {
+		const copy = new Headers(value)
+		seen.set(object, copy)
+		return copy as T
+	}
+	if (typeof AggregateError !== "undefined" && value instanceof AggregateError) {
+		const copy = new AggregateError(value.errors.map((error) => clonePreservingInstances(error, seen, policy)), value.message)
+		seen.set(object, copy)
+		copyOwnProperties(value, copy, seen, policy)
+		return copy as T
+	}
+	if (value instanceof Error) {
+		let copy: Error
+		try {
+			copy = new (value.constructor as new (message?: string) => Error)(value.message)
+		} catch {
+			copy = new Error(value.message)
+		}
+		seen.set(object, copy)
+		copyOwnProperties(value, copy, seen, policy)
+		return copy as T
+	}
+	if (Array.isArray(value)) {
+		const copy: unknown[] = new Array(value.length)
+		seen.set(object, copy)
+		copyOwnProperties(value, copy, seen, policy, (key) => key === "length")
+		return copy as T
+	}
+	const prototype = Object.getPrototypeOf(value)
+	if (prototype === Object.prototype || prototype === null) {
+		const copy = Object.create(prototype) as Record<PropertyKey, unknown>
+		seen.set(object, copy)
+		copyOwnProperties(value, copy, seen, policy)
+		return copy as T
+	}
+
+	if (policy?.isMediaAsset?.(object)) {
+		const toJSON = (value as { toJSON?: unknown }).toJSON
+		if (typeof toJSON !== "function") return value
+		const json = toJSON.call(value)
+		if (json === value) return value
+		// Guard re-entry when a custom toJSON implementation returns a container
+		// that references the original instance.
+		seen.set(object, object)
+		const input = clonePreservingInstances(json, seen, policy)
+		seen.delete(object)
+		if (input === object) return value
+		try {
+			const copy = new (value.constructor as new (input: unknown) => unknown)(input)
+			seen.set(object, copy)
+			copyOwnProperties(value, copy as object, seen, policy)
+			return copy as T
+		} catch {
+			return value
+		}
+	}
+	if (policy?.isMessage?.(object)) {
+		const copy = Object.create(prototype) as object
+		seen.set(object, copy)
+		copyOwnProperties(value, copy, seen, policy)
+		return copy as T
+	}
+	return value
+}
+
 function modelName(model: ModelRef): string {
 	return `${model.providerID}/${model.id}${model.variant && model.variant !== "default" ? `#${model.variant}` : ""}`
 }
@@ -188,6 +363,10 @@ export async function installV2CompactionFallback(
 	options: V2CompactionFallbackOptions,
 ): Promise<V2CompactionFallback> {
 	const { config } = options
+	const clonePolicy: RequestClonePolicy = {
+		isMessage: options.clonePolicy?.isMessage ?? defaultClonePolicy.isMessage,
+		isMediaAsset: options.clonePolicy?.isMediaAsset ?? defaultClonePolicy.isMediaAsset,
+	}
 	const children = new Map<string, ChildRecord>()
 	const removed = new Map<string, number>()
 	/** Latest run per parent session. Superseded runs are cancelled, not overwritten. */
@@ -297,7 +476,6 @@ export async function installV2CompactionFallback(
 		let succeeded = false
 		try {
 			const admission = ctx.session.create({
-				parentID,
 				title: "Compaction fallback",
 				agent: options.childAgent?.(parentAgent) ?? parentAgent,
 				model: parseModel(model),
@@ -435,7 +613,8 @@ export async function installV2CompactionFallback(
 		if (disposed || event.result || options.streamHealthy?.() === false) return
 		options.clearMainTimer?.(event.sessionID)
 		// Snapshot before any await so later host mutations cannot reach the child.
-		const snapshot = structuredClone({ system: event.system, messages: event.messages, options: event.options })
+		// Preserve class instances (for example Media.Asset) while copying mutable request data.
+		const snapshot = clonePreservingInstances({ system: event.system, messages: event.messages, options: event.options }, new WeakMap(), clonePolicy)
 		// A superseded run is a real parent cancellation for its own compaction, so it rejects.
 		const previous = runs.get(event.sessionID)
 		if (previous) cancelRun(previous, "hard")
@@ -461,7 +640,7 @@ export async function installV2CompactionFallback(
 		const record = children.get(event.sessionID)
 		if (!record) return
 		// Children get the saved history (system, messages, options) with tools removed. Clone per request.
-		const copy = structuredClone(record.snapshot)
+		const copy = clonePreservingInstances(record.snapshot, new WeakMap(), clonePolicy)
 		event.system = copy.system as typeof event.system
 		const messages = copy.messages as typeof event.messages
 		// The snapshot is older history only. Its final message may be a real user turn, so the

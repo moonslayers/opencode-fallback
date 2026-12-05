@@ -125,13 +125,15 @@ also loses this plugin's in-memory background delivery jobs; restart when idle.
   durable ledger across cold restarts. When a reloaded generation does not own
   the child, an unchanged idle failure/interruption is observed for 30 seconds
   before being reported, to allow an admitted continuation to start.
-- Compaction uses a dedicated summary hook. Attempts run in temporary native
-  child sessions with the saved structured history, system instructions, and
+- When `compaction_fallback` is enabled, compaction uses a dedicated summary hook.
+  Attempts run in temporary native child sessions with the saved structured history, system instructions, and
   request options for the original model; fallback models use their native
   compaction-agent options and output limits. Tools are disabled. Hung attempts are interrupted before
-  advancing the chain, and children are removed afterwards. The parent model
-  and agent stay selected, and no continuation prompt is appended for compaction.
-  `compaction`-specific chains take precedence over the parent agent's chain.
+  advancing the chain, and children are removed afterwards. Children are created
+  without a parent link so they cannot wake the parent session; while a compaction
+  is running, a child may briefly appear as a top-level session in session lists.
+  The parent model and agent stay selected, and no continuation prompt is appended
+  for compaction. `compaction`-specific chains take precedence over the parent agent's chain.
 - Without an available compaction fallback, native retries and slow streaming
   requests are preserved. Title and transient generation retain native retries.
 - `notify_on_fallback` publishes typed server events to the automatically loaded
@@ -141,7 +143,7 @@ also loses this plugin's in-memory background delivery jobs; restart when idle.
   Stream loss or unload abandons plugin-owned compaction attempts and leaves
   native summary generation available; a user interrupt cancels the compaction.
 
-Validated against **OpenCode v2.0.27 and v2.0.28** using local mock providers for a 429
+Validated against **OpenCode v2.0.27, v2.0.28, and v2.4.4** using local mock providers for a 429
 after a completed tool call, primary and backup streams with no first token,
 legacy `opencode.jsonc` and Markdown agent chains, parent-visible foreground subagent
 results, compaction timeout cascades and cancellation, cross-protocol compaction
@@ -275,7 +277,13 @@ All fields are optional — omit any you want to keep at the default.
   // Replacement for foreground task calls. Keeps the parent's task
   // promise pending across child retries. Background jobs are unsupported.
   // Default: true. Set false to use OpenCode's native task tool instead.
-  "foreground_task_fallback": true
+  "foreground_task_fallback": true,
+
+  // V2 only: allow compaction to fall back to other models. When false,
+  // compaction stays on the running model and native retries are preserved.
+  // V1 ignores this option and keeps its legacy compaction fallback behavior.
+  // Default: false. Set true to opt in to compaction fallback.
+  "compaction_fallback": false
 }
 ```
 
