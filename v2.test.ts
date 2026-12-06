@@ -19,6 +19,7 @@ type Overrides = {
 	remove: (args: { sessionID: string }) => unknown
 	switchModel: (args: { sessionID: string; model: ModelRef }) => unknown
 	prompt: (args: PromptArgs) => unknown
+	context: () => unknown
 	modelList: () => unknown
 }
 interface EventQueue extends AsyncIterable<OpenCodeEvent> {
@@ -166,7 +167,7 @@ async function fixture(
 			}
 			throw new Error("Unexpected unowned session.create in setupV2 fixture")
 		},
-		context: async () => [{ type: "assistant", content: [{ type: "text", text: "RECOVERED_CHILD_RESULT" }] }],
+		context: async () => overrides.context ? overrides.context() : [{ type: "assistant", content: [{ type: "text", text: "RECOVERED_CHILD_RESULT" }] }],
 		hook: async (name: string, callback: (input: any) => unknown) => {
 			registered.push(name)
 			const previous = callbacks.get(name)
@@ -287,6 +288,10 @@ const badRequest = { name: "APIError", message: "400 Bad request: invalid schema
 async function invokeContext(f: Fixture, id = sessionID, agent = "build", model = original) {
 	f.activeModels.set(id, model)
 	await f.callbacks.get("context")!({ sessionID: id, agent, model } as SessionHooks["context"])
+}
+
+function contextWithMessages(id: string, messages: unknown[], agent = "build", model = original) {
+	return { sessionID: id, agent, model, system: [], messages, options: {}, tools: {} } as unknown as SessionHooks["context"]
 }
 
 function compactionEvent(id = sessionID, agent = "build", model = original) {
@@ -719,6 +724,153 @@ describe("setupV2 legacy OpenCode agent configuration", () => {
 		failure(f)
 		await until(() => f.prompts.length === 1, "valid backup after malformed legacy ref")
 		expect(f.switches[0]?.model.id).toBe("reloaded")
+	})
+})
+
+describe("setupV2 native subagent fallback notices", () => {
+	test("rewrites an intermediate native error into a fallback-in-progress notice", async () => {
+		const f = await fixture({ fallback_models: ["backup/b"], timeout_seconds: 0 })
+		await invokeContext(f, "child", "build", original)
+		failure(f, "child")
+		await until(() => f.prompts.length === 1, "fallback admission")
+		const notice = '<background-result state="error" kind="subagent" sessionID="child" description="task">\nrate limit\n</background-result>'
+		const event = contextWithMessages("parent", [{ role: "user", content: [{ type: "text", text: notice }] }])
+		await f.callbacks.get("context")!(event)
+		const text = (event.messages[0] as any).content[0].text
+		expect(text).toContain('state="running"')
+		expect(text).toContain("Model fallback in progress")
+		expect(text).toContain("Do not launch a replacement")
+		expect(text).not.toContain("rate limit")
+	})
+
+	test("leaves native notices untouched when foreground_task_fallback is disabled", async () => {
+		const f = await fixture({ foreground_task_fallback: false, fallback_models: ["backup/b"], timeout_seconds: 0 })
+		await invokeContext(f, "child", "build", original)
+		failure(f, "child")
+		await until(() => f.prompts.length === 1, "fallback admission")
+		const notice = '<background-result kind="subagent" sessionID="child" state="error" description="task">\nrate limit\n</background-result>'
+		const event = contextWithMessages("parent", [{ role: "user", content: notice }])
+		await f.callbacks.get("context")!(event)
+		expect((event.messages[0] as any).content).toBe(notice)
+	})
+
+	test("leaves the final model failure untouched when the chain is exhausted", async () => {
+		const f = await fixture({ fallback_models: ["backup/b"], max_fallback_attempts: 1, timeout_seconds: 0 })
+		await invokeContext(f, "child", "build", original)
+		failure(f, "child")
+		await until(() => f.prompts.length === 1, "fallback admission")
+		await settle(20)
+		await invokeContext(f, "child", "build", backupB)
+		failure(f, "child", "backup-message")
+		await settle(20)
+		f.override("get", () => ({ outcome: "failed", time: { idle: Date.now() } }))
+		const notice = '<background-result kind="subagent" sessionID="child" state="error" description="task">\nfinal quota error\n</background-result>'
+		const event = contextWithMessages("parent", [{ role: "user", content: notice }, { role: "user", content: notice }])
+		await f.callbacks.get("context")!(event)
+		expect((event.messages[0] as any).content).toBe(notice)
+		expect((event.messages[1] as any).content).toBe("[Duplicate subagent notice omitted.]")
+	})
+
+	test("omits a stale duplicate error after the fallback has completed", async () => {
+		const f = await fixture({ fallback_models: ["backup/b"], timeout_seconds: 0 })
+		await invokeContext(f, "child", "build", original)
+		failure(f, "child")
+		await until(() => f.prompts.length === 1, "fallback admission")
+		await settle(20)
+		await invokeContext(f, "child", "build", backupB)
+		f.override("get", () => ({ outcome: "succeeded", time: { idle: Date.now() } }))
+		f.emit("session.execution.succeeded", { sessionID: "child" })
+		await settle(20)
+		const notice = '<background-result kind="subagent" sessionID="child" state="error" description="task">\nold rate limit\n</background-result>'
+		const event = contextWithMessages("parent", [{ role: "user", content: [{ type: "text", text: notice }] }])
+		await f.callbacks.get("context")!(event)
+		const text = (event.messages[0] as any).content[0].text
+		expect(text).toContain("Stale fallback notice omitted")
+		expect(text).not.toContain('state="error"')
+	})
+
+	test("does not mark an exhausted child recovered when idle follows the final failure", async () => {
+		const f = await fixture({ fallback_models: ["backup/b"], max_fallback_attempts: 1, timeout_seconds: 0 })
+		await invokeContext(f, "child", "build", original)
+		failure(f, "child")
+		await until(() => f.prompts.length === 1, "fallback admission")
+		await settle(20)
+		await invokeContext(f, "child", "build", backupB)
+		failure(f, "child", "backup-message")
+		await settle(20)
+		f.emit("session.idle", { sessionID: "child" })
+		await settle(20)
+		f.override("get", () => ({ outcome: "failed", time: { idle: Date.now() } }))
+		const notice = '<background-result kind="subagent" sessionID="child" state="error" description="task">\nfinal quota error\n</background-result>'
+		const event = contextWithMessages("parent", [{ role: "user", content: notice }])
+		await f.callbacks.get("context")!(event)
+		expect((event.messages[0] as any).content).toBe(notice)
+	})
+
+	test("keeps an old intermediate notice stale after the child is reused and finally fails", async () => {
+		const f = await fixture({ fallback_models: ["backup/b"], max_fallback_attempts: 1, cooldown_seconds: 0, timeout_seconds: 0 })
+		await invokeContext(f, "child", "build", original)
+		failure(f, "child")
+		await until(() => f.prompts.length === 1, "first fallback admission")
+		await settle(20)
+		await invokeContext(f, "child", "build", backupB)
+		const succeededAt = Date.now()
+		f.emit("session.execution.succeeded", { sessionID: "child" }, succeededAt)
+		await settle(20)
+
+		await f.callbacks.get("prompt")!(userPrompt("child"))
+		await invokeContext(f, "child", "build", original)
+		failure(f, "child")
+		await until(() => f.prompts.length === 2, "second fallback admission")
+		await settle(20)
+		await invokeContext(f, "child", "build", backupB)
+		failure(f, "child", "backup-message")
+		await settle(20)
+
+		const oldNotice = '<background-result kind="subagent" sessionID="child" state="error" description="task">\nold rate limit\n</background-result>'
+		const finalNotice = '<background-result kind="subagent" sessionID="child" state="error" description="task">\nfinal quota error\n</background-result>'
+		f.override("context", () => [
+			{ id: "old-notice", type: "synthetic", time: { created: succeededAt - 1000 } },
+			{ id: "final-notice", type: "synthetic", time: { created: Date.now() + 1000 } },
+		])
+		const event = contextWithMessages("parent", [
+			{ id: "old-notice", role: "user", content: oldNotice },
+			{ role: "assistant", content: "previous turn" },
+			{ id: "final-notice", role: "user", content: finalNotice },
+		])
+		await f.callbacks.get("context")!(event)
+		expect((event.messages[0] as any).content).toContain("Stale fallback notice omitted")
+		expect((event.messages[0] as any).content).not.toContain('state="error"')
+		expect((event.messages[2] as any).content).toBe(finalNotice)
+	})
+
+	test("does not deduplicate identical final failures from separate child requests", async () => {
+		const f = await fixture({ fallback_models: ["backup/b"], max_fallback_attempts: 1, cooldown_seconds: 0, timeout_seconds: 0 })
+		const exhaust = async (expectedPrompts: number) => {
+			await f.callbacks.get("prompt")!(userPrompt("child"))
+			await invokeContext(f, "child", "build", original)
+			failure(f, "child")
+			await until(() => f.prompts.length === expectedPrompts, `fallback admission ${expectedPrompts}`)
+			await settle(20)
+			await invokeContext(f, "child", "build", backupB)
+			failure(f, "child", "backup-message")
+			await settle(20)
+		}
+		await exhaust(1)
+		const notice = '<background-result kind="subagent" sessionID="child" state="error" description="task">\nfinal quota error\n</background-result>'
+		const first = contextWithMessages("parent", [{ role: "user", content: notice }])
+		await f.callbacks.get("context")!(first)
+		expect((first.messages[0] as any).content).toBe(notice)
+
+		await exhaust(2)
+		const second = contextWithMessages("parent", [
+			{ role: "user", content: notice },
+			{ role: "assistant", content: "previous turn" },
+			{ role: "user", content: notice },
+		])
+		await f.callbacks.get("context")!(second)
+		expect((second.messages[0] as any).content).toBe(notice)
+		expect((second.messages[2] as any).content).toBe(notice)
 	})
 })
 

@@ -106,25 +106,32 @@ also loses this plugin's in-memory background delivery jobs; restart when idle.
   model request gets a fresh window.
 - Cooldowns and maximum fallback attempts apply; later user turns can recover
   to the original model. Manual model selections are respected.
-- Subagent sessions use the same session-level fallback machinery. With
-  `foreground_task_fallback` enabled (the default), the native foreground
-  `subagent` call stays pending through an owned fallback and returns the
-  recovered child's answer to its parent. Child creation, agent selection and
-  permissions remain owned by OpenCode; background outcome delivery uses the
-  adapter described below.
-- Background subagents (`background: true`) return OpenCode's native running
+- Normal subagent calls keep OpenCode's native child sessions and `parentID`, so
+  they do not appear as main sessions in history. With
+  `foreground_task_fallback` enabled (the default), the plugin rewrites an
+  intermediate native error notice in the parent's model context into a
+  fallback-in-progress notice: the orchestrator is told the child is still
+  running and must not launch a replacement. Duplicate stale error notices after
+  a successful fallback are omitted. If the last model fails and no fallback
+  remains, the real error passes through unchanged.
+- Explicit background calls (`background: true`) return a native-shaped running
   result immediately, so the parent turn finishes and accepts new prompts while
-  the child is pending. An owned fallback runs in the background child; the
-  outcome is delivered once, as a native-shaped `<subagent>` notification with a
-  per-call `msg_` id, after the child settles. Limitations: native explicit
-  promotion and blocking job promotion remain native-owned, and the plugin cannot
-  suppress native failure state. When the chain is exhausted, the child delivers
-  one error outcome (`--background-exhausted`). A user interruption of the child
-  delivers one cancelled outcome (`--native-cancel`). Pending delivery can rebind
-  across an in-process reload; it waits for an active plugin binding and has no
-  durable ledger across cold restarts. When a reloaded generation does not own
-  the child, an unchanged idle failure/interruption is observed for 30 seconds
-  before being reported, to allow an admitted continuation to start.
+  the child is pending. New plugin-owned children are parentless and archived out
+  of the main history, and the final outcome is delivered once as a `<subagent>`
+  notification with a per-call `msg_` id after fallback settles. Resuming a native
+  child with `sessionID` keeps OpenCode's native delivery ownership, so the host
+  sends the single `<background-result>` and the plugin does not add a duplicate.
+  Hosts without archived-session support retain native background behavior. When
+  the chain is exhausted, the child delivers one error outcome
+  (`--background-exhausted`). A user interruption delivers one cancelled outcome
+  (`--native-cancel`). Pending delivery can rebind across an in-process reload; it
+  waits for an active plugin binding and has no durable ledger across cold
+  restarts. When a reloaded generation does not own the child, an unchanged idle
+  failure/interruption is observed for 30 seconds before being reported, to allow
+  an admitted continuation to start.
+- Set `foreground_task_fallback: false` to retain raw OpenCode native subagent
+  notices. The plugin still performs session-level model fallback, but the parent
+  sees every native background-result, including intermediate failed attempts.
 - When `compaction_fallback` is enabled, compaction uses a dedicated summary hook.
   Attempts run in temporary native child sessions with the saved structured history, system instructions, and
   request options for the original model; fallback models use their native
@@ -274,9 +281,11 @@ All fields are optional — omit any you want to keep at the default.
   // Default: []
   "fallback_models": [],
 
-  // Replacement for foreground task calls. Keeps the parent's task
-  // promise pending across child retries. Background jobs are unsupported.
-  // Default: true. Set false to use OpenCode's native task tool instead.
+  // Rewrite intermediate native subagent errors as fallback-in-progress notices
+  // and omit stale duplicates after recovery. Final model failures pass through.
+  // Normal calls keep native child sessions. New background: true calls use an
+  // archived parentless child; resuming a native child keeps native delivery.
+  // Set false for raw native notices. Default: true.
   "foreground_task_fallback": true,
 
   // V2 only: allow compaction to fall back to other models. When false,
@@ -467,9 +476,13 @@ If your default binary is v1, set `OPENCODE_V2_BIN` to a v2 binary path for
 and local providers. Unit tests exercise both implementations.
 
 Additional host regressions: `bun run foreground-task.integration.ts --model-scoped`,
-`--markdown-global`, `--markdown-json`, and `--main-session`. These cases
-verify continuation without duplicating the original task and preservation
-of completed tool results.
+`--markdown-global`, `--markdown-json`, and `--main-session`. The V2
+`--foreground-task`, `--foreground-cascade`, and `--native-exhausted` scenarios
+assert that retry notices do not relaunch the child, native `parentID` is kept,
+and the final model failure still reaches the parent. `--background-resume`
+asserts that resuming a native child keeps host-owned delivery and produces one
+final notification. These cases verify continuation without duplicating the
+original task and preservation of completed tool results.
 
 ## License
 

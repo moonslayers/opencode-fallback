@@ -1,7 +1,8 @@
 // Real OpenCode v2 host regression:
-//   bun run v2.integration.ts [--hung-primary] [--hung-backup] [--legacy-config] [--markdown-agent] [--foreground-task] [--notifications | --tui]
+//   bun run v2.integration.ts [--hung-primary] [--hung-backup] [--legacy-config] [--markdown-agent] [--foreground-task | --foreground-cascade | --native-exhausted] [--notifications | --tui]
 //   bun run v2.integration.ts --compaction [--hung-primary | --hung-backup | --cancel-compaction | --anthropic-backup] [--notifications]
 //   bun run v2.integration.ts --background-task [--hung-primary | --background-no-error | --background-exhausted | --native-reload | --native-cancel]
+//   bun run v2.integration.ts --background-resume
 //   bun run v2.integration.ts --synthetic-contract
 //   bun run v2.integration.ts --streaming-tool-input
 // The host and both model responses are local; no provider credentials or billable calls.
@@ -28,13 +29,20 @@ assert.match(hostVersion, /\bv?2\./, `This regression requires an OpenCode v2 ho
 const hungPrimaryFlag = Bun.argv.includes("--hung-primary")
 const hangingBackup = Bun.argv.includes("--hung-backup")
 const legacyConfig = Bun.argv.includes("--legacy-config")
-// --background-task: the parent starts the same child with native background:true (parent keeps its turn).
+// --background-task: the parent starts a new child with background:true (parent keeps its turn).
 const backgroundTask = Bun.argv.includes("--background-task")
+// --background-resume: the parent resumes a native child with background:true; the host owns the only final notification.
+const backgroundResume = Bun.argv.includes("--background-resume")
+const backgroundScenario = backgroundTask || backgroundResume
 // --background-no-error: the child succeeds natively; no fallback runs.
 const backgroundNoError = Bun.argv.includes("--background-no-error")
 // --background-exhausted: primary and the only backup both fail; one final error is delivered.
 const backgroundExhausted = Bun.argv.includes("--background-exhausted")
-const foregroundTask = Bun.argv.includes("--foreground-task") || backgroundTask
+const nativeCascade = Bun.argv.includes("--native-cascade")
+const nativeExhausted = Bun.argv.includes("--native-exhausted")
+const foregroundCascade = Bun.argv.includes("--foreground-cascade") || nativeCascade
+const nativeForeground = Bun.argv.includes("--foreground-task") || Bun.argv.includes("--native-foreground") || foregroundCascade || nativeExhausted
+const foregroundTask = nativeForeground || backgroundScenario
 const markdownAgent = Bun.argv.includes("--markdown-agent")
 const compaction = Bun.argv.includes("--compaction")
 const cancelCompaction = Bun.argv.includes("--cancel-compaction")
@@ -46,10 +54,15 @@ const notifications = Bun.argv.includes("--notifications") || tuiMode
 assert.ok(!cancelCompaction || compaction, "--cancel-compaction requires --compaction")
 assert.ok(!anthropicBackup || (compaction && !hungPrimaryFlag && !cancelCompaction && !foregroundTask), "--anthropic-backup requires a plain --compaction run")
 assert.ok(!compaction || !foregroundTask, "--compaction does not combine with --foreground-task")
+assert.ok(!foregroundCascade || (foregroundTask && !backgroundScenario && !hungPrimaryFlag && !hangingBackup && !legacyConfig && !markdownAgent), "--foreground-cascade runs as a standalone foreground scenario")
+assert.ok(!nativeForeground || (!backgroundScenario && !hangingBackup), "--native foreground scenarios require the standalone parent fixture")
+assert.ok(!(nativeExhausted && hungPrimaryFlag), "--native-exhausted does not combine with --hung-primary")
+assert.ok(!nativeExhausted || (nativeForeground && !nativeCascade), "--native-exhausted runs as a standalone native-child scenario")
 assert.ok(!(tuiMode && (compaction || foregroundTask)), "--tui covers the primary fallback path only")
 assert.ok(!(backgroundNoError && backgroundExhausted), "--background-no-error and --background-exhausted are mutually exclusive")
 assert.ok(backgroundTask || !(backgroundNoError || backgroundExhausted), "--background-no-error and --background-exhausted require --background-task")
-assert.ok(!backgroundTask || !(compaction || tuiMode || anthropicBackup || hangingBackup || cancelCompaction || Bun.argv.includes("--foreground-task")), "--background-task covers only the primary child fallback path")
+assert.ok(!backgroundResume || (backgroundScenario && !backgroundNoError && !backgroundExhausted && !hungPrimaryFlag), "--background-resume runs as a standalone native-child resume scenario")
+assert.ok(!backgroundScenario || !(compaction || tuiMode || anthropicBackup || hangingBackup || cancelCompaction || Bun.argv.includes("--foreground-task")), "background scenarios cover only the primary child fallback path")
 assert.ok(!(backgroundNoError && hungPrimaryFlag), "--background-no-error does not combine with --hung-primary")
 // --synthetic-contract: duplicate-ID behavior of the host synthetic API (no model turn); runs alone.
 const syntheticContract = Bun.argv.includes("--synthetic-contract")
@@ -61,8 +74,8 @@ assert.ok(!(nativeReload && nativeCancel), "--native-reload and --native-cancel 
 assert.ok(!(nativeReload || nativeCancel) || (backgroundTask && !backgroundNoError && !backgroundExhausted), "--native-reload and --native-cancel need --background-task with a held backup (not --background-no-error or --background-exhausted)")
 // --streaming-tool-input: the read call's arguments stream for 3.2s with no text token under a 1s TTFT timeout; the healthy stream must not fall back.
 const streamingToolInput = Bun.argv.includes("--streaming-tool-input")
-assert.ok(!streamingToolInput || !(compaction || notifications || hungPrimaryFlag || hangingBackup || legacyConfig || markdownAgent || foregroundTask || backgroundTask || anthropicBackup || syntheticContract), "--streaming-tool-input runs alone")
-assert.ok(!syntheticContract || !(backgroundTask || compaction || tuiMode || notifications || hungPrimaryFlag || hangingBackup || legacyConfig || markdownAgent || anthropicBackup || nativeReload || nativeCancel), "--synthetic-contract runs alone")
+assert.ok(!streamingToolInput || !(compaction || notifications || hungPrimaryFlag || hangingBackup || legacyConfig || markdownAgent || foregroundTask || backgroundScenario || anthropicBackup || syntheticContract), "--streaming-tool-input runs alone")
+assert.ok(!syntheticContract || !(backgroundScenario || compaction || tuiMode || notifications || hungPrimaryFlag || hangingBackup || legacyConfig || markdownAgent || anthropicBackup || nativeReload || nativeCancel), "--synthetic-contract runs alone")
 // In compaction mode the initial turn must succeed, so --hung-primary hangs the compaction child instead.
 const hangingPrimary = hungPrimaryFlag && !compaction
 const compactionHangs = compaction && (hungPrimaryFlag || cancelCompaction)
@@ -76,6 +89,7 @@ const progressFile = join(project, "progress.txt")
 const progressMarker = "V2_COMPLETED_READ_RESULT_RETAINED"
 // The answer the child is asked to give: the primary's own answer when it succeeds, else the backup's.
 const childAnswer = backgroundNoError ? "PRIMARY_RESULT" : "BACKUP_RESULT"
+const expectedParentFinal = nativeExhausted ? "PARENT_SAW_FAILURE" : "BACKUP_RESULT"
 const taskPrompt = hangingPrimary
 	? `Reply with ${childAnswer}.`
 	: compaction ? `Read ${progressFile}, then reply with PRIMARY_DONE.` : `Read ${progressFile}, then reply with ${childAnswer}.`
@@ -88,6 +102,8 @@ const notificationEvents: any[] = []
 let compacting = false
 let primaryAttempts = 0
 let parentAttempts = 0
+let backgroundResumeStarted = false
+let backgroundResumeAcknowledged = false
 let runSucceeded = false
 let host: ReturnType<typeof Bun.spawn> | undefined
 let hostStdout: Promise<string> | undefined
@@ -133,6 +149,12 @@ const anthropicStream = (text: string) => {
 const rateLimit = () => Response.json({
 	error: {
 		message: "Too Many Requests: REQUEST_LIMIT_EXCEEDED: Exceeded workspace input tokens per minute rate limit",
+		type: "rate_limit_error",
+	},
+}, { status: 429 })
+const modelRateLimit = () => Response.json({
+	error: {
+		message: "Too Many Requests: REQUEST_LIMIT_EXCEEDED: Exceeded model-scoped input tokens per minute rate limit",
 		type: "rate_limit_error",
 	},
 }, { status: 429 })
@@ -193,6 +215,36 @@ const gatedBackup = (model: string) => {
 		},
 	}), { headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } })
 }
+// Parent that first creates a native foreground child, then resumes that exact
+// child with background:true. The host must own the only final notification.
+const parentBackgroundResumeTurn = (body: any) => {
+	const text = JSON.stringify(body.messages).replace(/\\"/g, '"')
+	const completed = /<(?:subagent|background-result)\b[^>]*\bsessionID="([^"]+)"[^>]*\bstate="completed"/.exec(text)?.[1]
+	if (completed && (!backgroundResumeStarted || backgroundResumeAcknowledged)) {
+		if (backgroundResumeStarted) return stream("parent", { content: "PARENT_SAW_RESULT" }, "stop")
+		backgroundResumeStarted = true
+		return stream("parent", { tool_calls: [{ index: 0, id: "call_v2_background_resume", type: "function", function: {
+			name: "subagent", arguments: JSON.stringify({ agent: "fallback-regression", description: "Resume native child", prompt: "Continue the previous task and reply with BACKUP_RESULT.", sessionID: completed, background: true }),
+		} }] }, "tool_calls")
+	}
+	if (text.includes("Model fallback in progress")) return stream("parent", { content: "FALLBACK_ACK" }, "stop")
+	if (/<background-result\b[^>]*\bstate="error"/.test(text)) {
+		return stream("parent", { tool_calls: [{ index: 0, id: `call_v2_subagent_duplicate_${parentAttempts}`, type: "function", function: {
+			name: "subagent", arguments: JSON.stringify({ agent: "fallback-regression", description: "Duplicate after error", prompt: taskPrompt }),
+		} }] }, "tool_calls")
+	}
+	if (body.messages.some((message: any) => message.role === "tool")) {
+		if (/<subagent sessionID="[^"]+" state="running"/.test(text)) {
+			backgroundResumeAcknowledged = true
+			return stream("parent", { content: "BACKGROUND_STARTED" }, "stop")
+		}
+		return stream("parent", { content: "FALLBACK_ACK" }, "stop")
+	}
+	return stream("parent", { tool_calls: [{ index: 0, id: "call_v2_subagent", type: "function", function: {
+		name: "subagent", arguments: JSON.stringify({ agent: "fallback-regression", description: "Read progress and answer", prompt: taskPrompt }),
+	} }] }, "tool_calls")
+}
+
 // Parent of a background child. Turn 1 starts the child in background; turn 2 acknowledges the running result;
 // a probe prompt sent while the child is pending is answered directly; the delivered outcome gets a final answer.
 const parentBackgroundTurn = (body: any) => {
@@ -227,6 +279,7 @@ const mock = Bun.serve({
 		if (Object.hasOwn(body, "tools") && Array.isArray(body.tools) && body.tools.length === 0) {
 			return Response.json({ error: { type: "invalid_request_error", param: "tools", message: "tools must not be an empty array" } }, { status: 400 })
 		}
+		if (model === "parent" && backgroundResume) return parentBackgroundResumeTurn(body)
 		if (model === "parent" && backgroundTask) return parentBackgroundTurn(body)
 		if (model === "parent") {
 			if (parentAttempts++ === 0) return stream(model, {
@@ -234,6 +287,21 @@ const mock = Bun.serve({
 					name: "subagent", arguments: JSON.stringify({ agent: "fallback-regression", description: "Read progress and answer", prompt: taskPrompt }),
 				} }],
 			}, "tool_calls")
+			const text = JSON.stringify(body.messages).replace(/\\"/g, '"')
+			if (nativeForeground) {
+				// Simulate an orchestrator that relaunches only when it still sees a
+				// native terminal error. The plugin must rewrite that notice first.
+				if (/<background-result\b[^>]*\bstate="error"/.test(text)) {
+					if (nativeExhausted) return stream(model, { content: "PARENT_SAW_FAILURE" }, "stop")
+					return stream(model, {
+						tool_calls: [{ index: 0, id: `call_v2_subagent_retry_${parentAttempts}`, type: "function", function: {
+							name: "subagent", arguments: JSON.stringify({ agent: "fallback-regression", description: "Duplicate after error", prompt: taskPrompt }),
+						} }],
+					}, "tool_calls")
+				}
+				if (/<background-result\b[^>]*\bstate="completed"/.test(text)) return stream(model, { content: "BACKUP_RESULT" }, "stop")
+				return stream(model, { content: "FALLBACK_ACK" }, "stop")
+			}
 			assert.ok(JSON.stringify(body.messages.filter((message: any) => message.role === "tool")).includes("BACKUP_RESULT"),
 				"Parent did not receive the recovered child result")
 			return stream(model, { content: "BACKUP_RESULT" }, "stop")
@@ -259,11 +327,12 @@ const mock = Bun.serve({
 			if (hangingPrimary) return hang(request, model)
 			// Background success: the child's second primary attempt answers normally, so no fallback runs.
 			if (backgroundNoError) return stream(model, { content: "PRIMARY_RESULT" }, "stop")
-			return rateLimit()
+			return foregroundCascade ? modelRateLimit() : rateLimit()
 		}
 
-		assert.ok(model === "backup" || (hangingBackup && model === "backup2"), `Unexpected model request: ${JSON.stringify(body)}`)
-		if (backgroundExhausted && model === "backup") return rateLimit()
+		assert.ok(model === "backup" || (hangingBackup && model === "backup2") || (foregroundCascade && (model === "backup2" || model === "backup3")), `Unexpected model request: ${JSON.stringify(body)}`)
+		if (foregroundCascade && (model === "backup" || model === "backup2")) return modelRateLimit()
+		if ((backgroundExhausted || nativeExhausted) && model === "backup") return rateLimit()
 		if (backgroundTask && model === "backup") return gatedBackup(model)
 		if (hangingBackup && model === "backup") {
 			return new Response(new ReadableStream<Uint8Array>(), { headers: { "content-type": "text/event-stream" } })
@@ -336,12 +405,12 @@ try {
 	const installOutput = new Response(install.stderr).text()
 	assert.equal(await install.exited, 0, await installOutput)
 	const pluginOptions = {
-		fallback_models: ["mock-backup/backup", ...(hangingBackup ? ["mock-backup/backup2"] : [])],
+		fallback_models: ["mock-backup/backup", ...(hangingBackup || foregroundCascade ? ["mock-backup/backup2"] : []), ...(foregroundCascade ? ["mock-backup/backup3"] : [])],
 		timeout_seconds: cancelCompaction ? 30 : streamingToolInput ? 1 : hungPrimaryFlag || hangingBackup ? 3 : 10,
 		notify_on_fallback: notifications,
 		...(compaction ? { compaction_fallback: true } : {}),
 	}
-	const providerModels = Object.fromEntries(["primary", "backup", "backup2", "parent"].map((id) => [id, {
+	const providerModels = Object.fromEntries(["primary", "backup", "backup2", "backup3", "parent"].map((id) => [id, {
 		modelID: id,
 		name: `Local ${id}`,
 		limit: { context: 32000, output: 4096 },
@@ -375,7 +444,7 @@ try {
 				name: "Local backup fixture",
 				package: "@opencode/ai/providers/openai-compatible",
 				settings: { baseURL: `http://127.0.0.1:${mock.port}/v1`, apiKey: "local-test" },
-				models: { backup: providerModels.backup, ...(hangingBackup ? { backup2: providerModels.backup2 } : {}) },
+				models: { backup: providerModels.backup, ...(hangingBackup || foregroundCascade ? { backup2: providerModels.backup2 } : {}), ...(foregroundCascade ? { backup3: providerModels.backup3 } : {}) },
 			},
 		},
 		[legacyConfig ? "agent" : "agents"]: {
@@ -516,26 +585,25 @@ try {
 		.join("\n")
 	// Native v2 delivers a background outcome as a synthetic item. It is either already in the parent transcript
 	// or still queued in the parent inbox, so both are read and de-duplicated by item ID.
-	const subagentDeliveries = async (childID: string): Promise<Array<{ id: string; state: string; text: string }>> => {
+	const subagentDeliveries = async (childID: string): Promise<Array<{ id: string; kind: string; state: string; text: string }>> => {
 		const inboxResponse = await api(`/session/${session.id}/inbox`, { signal: AbortSignal.timeout(10000) })
 		assert.equal(inboxResponse.status, 200, await inboxResponse.clone().text())
 		const inboxBody = await inboxResponse.json() as any
 		const inbox = Array.isArray(inboxBody) ? inboxBody : inboxBody.data ?? inboxBody.items ?? []
 		assert.ok(Array.isArray(inbox), `Inbox did not return an array: ${JSON.stringify(inboxBody)}`)
-		const found = new Map<string, { id: string; state: string; text: string }>()
+		const found = new Map<string, { id: string; kind: string; state: string; text: string }>()
 		for (const item of [...await messagesOf(), ...inbox]) {
 			if (item.type !== "synthetic") continue
 			const text = JSON.stringify(item).replace(/\\"/g, '"')
-			const match = new RegExp(`<subagent sessionID="${childID}" state="(\\w+)"`).exec(text)
-			if (match) found.set(String(item.id ?? item.synthetic?.id ?? JSON.stringify(item)), { id: String(item.id ?? ""), state: match[1]!, text })
+			for (const match of text.matchAll(/<(subagent|background-result)\b([^>]*)>/g)) {
+				const attrs = match[2]!
+				if (/\bsessionID="([^"]+)"/.exec(attrs)?.[1] !== childID) continue
+				const state = /\bstate="([^"]+)"/.exec(attrs)?.[1]
+				if (!state) continue
+				found.set(String(item.id ?? item.synthetic?.id ?? JSON.stringify(item)), { id: String(item.id ?? ""), kind: match[1]!, state, text })
+			}
 		}
 		return [...found.values()]
-	}
-	const childSessions = async (): Promise<any[]> => {
-		const response = await api(`/session?${new URLSearchParams({ parentID: session.id, "location[directory]": project })}`, { signal: AbortSignal.timeout(10000) })
-		assert.equal(response.status, 200, await response.clone().text())
-		const body = await response.json() as any
-		return Array.isArray(body) ? body : body.items ?? body.data
 	}
 	const userPromptCount = (transcript: any[]) =>
 		JSON.stringify(transcript.filter((message: any) => message.type === "user")).split(taskPrompt).length - 1
@@ -753,6 +821,34 @@ try {
 				...(anthropicBackup ? { backupProtocol: "anthropic-messages", backupMaxTokens: final.body.max_tokens, primaryMaxTokens: first.body.max_tokens ?? first.body.max_completion_tokens } : {}),
 			}
 		}
+	} else if (backgroundResume) {
+		mode = "background-native-resume"
+		const acknowledged = await waitUntil("parent running acknowledgement for resumed child", async () => {
+			const transcript = await messagesOf()
+			return assistantTexts(transcript).includes("BACKGROUND_STARTED") && transcript
+		}, 30000)
+		const childID = /<subagent sessionID="([^"]+)" state="running"[^>]*>/.exec(JSON.stringify(acknowledged).replace(/\\"/g, '"'))?.[1]
+		assert.ok(childID, "Resumed running tool result does not carry the child session ID")
+		const childResponse = await api(`/session/${childID}`, { signal: AbortSignal.timeout(10000) })
+		assert.equal(childResponse.status, 200, await childResponse.clone().text())
+		const childInfo = await childResponse.json() as any
+		assert.equal((childInfo.data ?? childInfo).parentID, session.id, "Resumed native child lost its parentID")
+		await waitUntil("parent answer to native background result", async () => assistantTexts(await messagesOf()).includes("PARENT_SAW_RESULT") || undefined, 30000)
+		await Bun.sleep(1500)
+		const deliveries = (await subagentDeliveries(childID)).filter((delivery) => delivery.text.includes('description="Resume native child"'))
+		assert.equal(deliveries.length, 1, `Resumed native child must deliver exactly one outcome, got ${JSON.stringify(deliveries)}`)
+		assert.equal(deliveries[0]!.kind, "background-result", "Resumed native child must keep host-owned delivery")
+		assert.equal(deliveries[0]!.state, "completed", "Resumed native child did not complete")
+		assert.ok(deliveries[0]!.text.includes(childAnswer), "Native background result lacks the child answer")
+		const parentRequests = requests.filter((request) => request.model === "parent")
+		assert.ok(parentRequests.some((request) => JSON.stringify(request.body.messages).includes("Model fallback in progress")), "Parent never saw the fallback-in-progress notice")
+		assert.ok(parentRequests.every((request) => !JSON.stringify(request.body.messages).includes("Duplicate after error")), "Orchestrator relaunched the resumed child after an intermediate error")
+		assert.deepEqual(calls.filter((model) => model !== "parent"), ["primary", "primary", "backup", "backup"], "Resumed native child did not preserve the expected fallback and resume path")
+		const childTranscript = await messagesFor(childID)
+		assert.equal(userPromptCount(childTranscript), 1, "Resumed child must store the original task exactly once")
+		assert.ok(JSON.stringify(childTranscript).includes(progressMarker), "Resumed child lost the completed read result")
+		serializedTranscript = JSON.stringify(await messagesOf())
+		backgroundReport = { outcome: "completed", children: 1, parentless: false, nativeDelivery: true, kind: "background-result", deliveries: deliveries.length }
 	} else if (backgroundTask) {
 		mode = backgroundExhausted ? "background-exhausted" : backgroundNoError ? "background-no-error" : nativeReload ? "background-native-reload" : nativeCancel ? "background-native-cancel" : hangingPrimary ? "background-hung-primary-ttft" : "background-429"
 		// The held backup exists only where a fallback must still succeed; exhaustion and success need no gate.
@@ -782,10 +878,20 @@ try {
 			const transcript = await messagesOf()
 			return assistantTexts(transcript).includes("BACKGROUND_STARTED") && transcript
 		}, 30000)
-		const children = await childSessions()
-		assert.equal(children.length, 1, `Expected exactly one background child: ${JSON.stringify(children)}`)
-		const childID = children[0].id
+		const childID = /<subagent sessionID="([^"]+)" state="running"[^>]*>/.exec(JSON.stringify(acknowledged).replace(/\\"/g, '"'))?.[1]
+		assert.ok(childID, "Running tool result does not carry the child session ID")
 		assert.ok(JSON.stringify(acknowledged).includes(childID), "Running tool result does not carry the child session ID")
+		const ownedChildResponse = await api(`/session/${childID}`, { signal: AbortSignal.timeout(10000) })
+		assert.equal(ownedChildResponse.status, 200, await ownedChildResponse.clone().text())
+		const ownedChildBody = await ownedChildResponse.json() as any
+		const ownedChildInfo = ownedChildBody.data ?? ownedChildBody
+		assert.equal(ownedChildInfo.parentID, undefined, "Plugin-owned background child must be parentless")
+		assert.ok(ownedChildInfo.time?.archived, "Plugin-owned background child must be archived")
+		const visibleResponse = await api(`/session?${new URLSearchParams({ archived: "false", parentID: "null", "location[directory]": project })}`, { signal: AbortSignal.timeout(10000) })
+		assert.equal(visibleResponse.status, 200, await visibleResponse.clone().text())
+		const visible = await visibleResponse.json() as any
+		const visibleSessions = Array.isArray(visible) ? visible : visible.data ?? visible.items ?? []
+		assert.ok(!visibleSessions.some((item: any) => item.id === childID), "Archived background child appeared as a main session")
 		if (gated) {
 			await waitUntil("held backup request", () => calls.includes("backup") || undefined, 30000)
 			// The parent stays usable while the child waits on the held fallback response.
@@ -839,6 +945,7 @@ try {
 		await Bun.sleep(1500)
 		const deliveries = await subagentDeliveries(childID)
 		assert.equal(deliveries.length, 1, `Expected exactly one background outcome, got ${deliveries.length}: ${JSON.stringify(deliveries.map((delivery) => delivery.state))}`)
+		assert.equal(deliveries[0]!.kind, "subagent", "Plugin-owned background child must use plugin delivery")
 		assert.equal(deliveries[0]!.state, expectedState, `Background outcome state mismatch: ${deliveries[0]!.text}; cancelReport=${JSON.stringify(cancelReport)}`)
 		if (expectedState === "completed") assert.ok(deliveries[0]!.text.includes(childAnswer), "Background outcome lacks the child answer")
 		if (nativeCancel) assert.ok(!deliveries[0]!.text.includes(childAnswer), "Cancelled outcome must not carry a child answer")
@@ -863,7 +970,9 @@ try {
 		continuationPromptSent = !backgroundNoError
 		backgroundReport = {
 			outcome: expectedState,
-			children: children.length,
+			children: 1,
+			parentless: true,
+			archived: true,
 			deliveries: deliveries.length,
 			parentProbeWhilePending: gated,
 			backupHeldUntilAssert: gated,
@@ -905,7 +1014,7 @@ try {
 		const answerDeadline = Date.now() + 15000
 		while (true) {
 			transcript = await messagesOf()
-			if (Array.isArray(transcript) && transcript.some((message: any) => message.type === "assistant" && JSON.stringify(message.content).includes("BACKUP_RESULT"))) break
+			if (Array.isArray(transcript) && transcript.some((message: any) => message.type === "assistant" && Array.isArray(message.content) && message.content.some((part: any) => part.type === "text" && part.text.includes(expectedParentFinal)))) break
 			if (Date.now() >= answerDeadline) throw new Error(`Fallback answer never arrived; calls=${JSON.stringify(calls)}`)
 			await Bun.sleep(100)
 		}
@@ -914,7 +1023,7 @@ try {
 			.filter((message: any) => message.type === "assistant" || message.info?.role === "assistant" || message.role === "assistant")
 			.map((message: any) => JSON.stringify(message.content ?? message.parts ?? message))
 			.join("\n")
-		const backupRequest = requests.find((request) => request.model === "backup")
+		const backupRequest = await waitUntil("backup model request", () => requests.find((request) => request.model === "backup"), 5000)
 		assert.ok(backupRequest, `Backup model was never called; model calls=${JSON.stringify(calls)}`)
 		const backupContext = JSON.stringify(backupRequest.body.messages)
 		if (!hangingPrimary) assert.ok(backupContext.includes(progressMarker), "Backup did not receive the completed read result")
@@ -923,10 +1032,42 @@ try {
 		const userTranscript = foregroundTask ? JSON.stringify(transcript.filter((message: any) => message.type === "user")) : serializedTranscript
 		assert.equal(userTranscript.split(taskPrompt).length - 1, 1, "Durable v2 transcript must store the original task exactly once")
 		if (!hangingPrimary && !foregroundTask) assert.ok(serializedTranscript.includes(progressMarker), "Durable v2 transcript lost the completed read result")
-		assert.ok(assistantTranscript.includes("BACKUP_RESULT"), "Durable v2 transcript lacks the backup assistant answer")
+		assert.ok(assistantTranscript.includes(expectedParentFinal), "Durable v2 transcript lacks the expected parent answer")
 		assert.ok(primaryAttempts >= (hangingPrimary ? 1 : 2), `Primary did not reach the expected failure path: ${JSON.stringify(calls)}`)
 		assert.equal(calls.at(-1), foregroundTask ? "parent" : hangingBackup ? "backup2" : "backup", `Fallback was not the final model response: ${JSON.stringify(calls)}`)
-		mode = foregroundTask ? "foreground-subagent" : markdownAgent ? "markdown-agent-429" : legacyConfig ? "legacy-config-429" : hangingPrimary ? "hung-primary-ttft" : hangingBackup ? "hung-backup-ttft" : "primary-429"
+		if (foregroundTask) {
+			const parentText = JSON.stringify(transcript).replace(/\\"/g, '"')
+			const childID = /ses_[a-zA-Z0-9]+/.exec(parentText)?.[0]
+			assert.ok(childID, "Native tool result did not retain the child session ID")
+			const childResponse = await api(`/session/${childID}`, { signal: AbortSignal.timeout(10000) })
+			assert.equal(childResponse.status, 200, await childResponse.clone().text())
+			const childInfo = await childResponse.json() as any
+			const visibleResponse = await api(`/session?${new URLSearchParams({ archived: "false", parentID: "null", "location[directory]": project })}`, { signal: AbortSignal.timeout(10000) })
+			assert.equal(visibleResponse.status, 200, await visibleResponse.clone().text())
+			const visible = await visibleResponse.json() as any
+			const visibleSessions = Array.isArray(visible) ? visible : visible.data ?? visible.items ?? []
+			assert.equal((childInfo.data ?? childInfo).parentID, session.id, "Native child must retain its parentID")
+			assert.ok(!visibleSessions.some((item: any) => item.id === childID), "Native child appeared as a main session")
+			const parentRequests = requests.filter((request) => request.model === "parent")
+			assert.equal(calls.filter((model) => model === "parent").length, foregroundCascade ? 6 : 4, "Native fallback should acknowledge the running call, rewrite each retry notice, and deliver the final result")
+			if (foregroundCascade) assert.deepEqual(calls.filter((model) => model !== "parent"), ["primary", "primary", "backup", "backup2", "backup3"], "Native fallback chain did not cascade exactly once per model")
+			if (nativeExhausted) assert.deepEqual(calls.filter((model) => model !== "parent"), ["primary", "primary", "backup"], "Exhausted native child must stop after the last model fails")
+			if (!hangingPrimary) assert.ok(parentRequests.some((request) => JSON.stringify(request.body.messages).includes("Model fallback in progress")), "Parent never saw the fallback-in-progress notice")
+			const errorRequests = parentRequests.filter((request) => /<background-result\b[^>]*\bstate="error"/.test(JSON.stringify(request.body.messages).replace(/\\"/g, '"')))
+			if (nativeExhausted) {
+				assert.equal(errorRequests.length, 1, "The final model failure must reach the parent exactly once")
+				assert.equal(errorRequests[0], parentRequests.at(-1), "The final model failure was hidden or arrived before fallback finished")
+			} else {
+				assert.equal(errorRequests.length, 0, "Parent model still saw a terminal subagent error during fallback")
+			}
+			assert.ok(parentRequests.every((request) => !JSON.stringify(request.body.messages).includes("Duplicate after error")), "Orchestrator relaunched the subagent after an intermediate error")
+			const childTranscript = await messagesFor(childID)
+			assert.equal(userPromptCount(childTranscript), 1, "Foreground child must store the original task exactly once")
+			if (!hangingPrimary) assert.ok(JSON.stringify(childTranscript).includes(progressMarker), "Foreground child lost the completed read result")
+			assert.ok(JSON.stringify(childTranscript).includes(FALLBACK_CONTINUATION_PROMPT), "Foreground child lacks the fallback continuation")
+		}
+		if (nativeExhausted) fallbackAnswered = false
+		mode = nativeExhausted ? "native-foreground-exhausted" : nativeCascade ? "native-foreground-cascade" : nativeForeground ? "native-foreground-fallback-notice" : foregroundCascade ? "foreground-subagent-cascade" : foregroundTask ? "foreground-subagent" : markdownAgent ? "markdown-agent-429" : legacyConfig ? "legacy-config-429" : hangingPrimary ? "hung-primary-ttft" : hangingBackup ? "hung-backup-ttft" : "primary-429"
 	}
 
 	if (notifications && !cancelCompaction) {

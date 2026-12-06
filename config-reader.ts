@@ -5,6 +5,9 @@
  * (passed via the plugin config hook), NOT from oh-my-opencode.jsonc.
  */
 
+import { existsSync, readFileSync } from "node:fs"
+import { dirname, join, resolve } from "node:path"
+import { parse as parseJsonc } from "jsonc-parser"
 import { logInfo } from "./logger"
 
 type AgentRecord = Record<string, unknown>
@@ -84,6 +87,44 @@ export function resolveAgentForSession(
 	}
 
 	return undefined
+}
+
+/**
+ * Resolve OpenCode's experimental.subagent_depth using the same root-to-project
+ * config order as the host. The plugin needs it because its parentless child
+ * sessions cannot use the host's native parentID depth walk.
+ */
+export function readSubagentDepth(directory: string): number {
+	const home = process.env.HOME || ""
+	const configHome = process.env.XDG_CONFIG_HOME || (home ? join(home, ".config") : "")
+	const files: string[] = []
+	if (configHome) files.push(join(configHome, "opencode", "opencode.jsonc"), join(configHome, "opencode", "opencode.json"))
+	const directories: string[] = []
+	let current = resolve(directory)
+	for (;;) {
+		directories.push(current)
+		const parent = dirname(current)
+		if (parent === current) break
+		current = parent
+	}
+	for (const dir of directories.reverse()) {
+		files.push(
+			join(dir, "opencode.jsonc"), join(dir, "opencode.json"),
+			join(dir, ".opencode", "opencode.jsonc"), join(dir, ".opencode", "opencode.json"),
+		)
+	}
+	let depth = 1
+	for (const file of files) {
+		if (!existsSync(file)) continue
+		try {
+			const config = parseJsonc(readFileSync(file, "utf-8")) as { experimental?: { subagent_depth?: unknown } } | undefined
+			const value = config?.experimental?.subagent_depth
+			if (typeof value === "number" && Number.isFinite(value) && value >= 0) depth = Math.floor(value)
+		} catch (error) {
+			logInfo("Failed to read OpenCode subagent depth", { file, error: String(error) })
+		}
+	}
+	return depth
 }
 
 export function getFallbackModelsForSession(

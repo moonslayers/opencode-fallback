@@ -17,7 +17,7 @@ import { BACKGROUND_RUNTIME } from "./v2-background-task"
 
 declare const __FALLBACK_BUILD_ID__: string | undefined
 export const V2_RUNTIME = Object.freeze({
-	revision: "streaming-ttft-v3",
+	revision: "native-subagent-notices-v6",
 	moduleID: crypto.randomUUID(),
 	buildID: typeof __FALLBACK_BUILD_ID__ === "string" ? __FALLBACK_BUILD_ID__ : "source",
 })
@@ -47,8 +47,24 @@ type SessionState = {
 	awaitingExecution: boolean
 	recoveryFailed?: boolean
 	ownedExecution?: boolean
+	terminalOutcome?: "succeeded" | "failed" | "interrupted"
 	requestKind?: SessionHooks["model.request"]["kind"]
 	lastAccess: number
+}
+
+type SubagentTerminal = {
+	outcome: "succeeded" | "failed" | "interrupted"
+	at: number
+	requestStartedAt?: number
+}
+type SubagentNotice = {
+	key: string
+	parentSessionID: string
+	childSessionID: string
+	notice: string
+	status: "retrying" | "stale" | "final"
+	requestStartedAt?: number
+	createdAt?: number
 }
 
 export function parseModelRef(value: string): ModelRef {
@@ -92,6 +108,8 @@ export async function setupV2(ctx: Plugin.Context) {
 		parseModelRef(model)
 	}
 	const states = new Map<string, SessionState>()
+	const subagentNotices = new Map<string, SubagentNotice>()
+	const subagentTerminals = new Map<string, SubagentTerminal[]>()
 	const controller = new AbortController()
 	const registrations: Array<{ dispose(): Promise<void> }> = []
 	let disposed = false
@@ -188,6 +206,26 @@ export async function setupV2(ctx: Plugin.Context) {
 		state.lastAccess = Date.now()
 		return state
 	}
+	const markSubagentNotices = (sessionID: string, status: SubagentNotice["status"]) => {
+		for (const notice of subagentNotices.values()) {
+			if (notice.childSessionID === sessionID && notice.status === "retrying") notice.status = status
+		}
+	}
+	const recordSubagentTerminal = (sessionID: string, outcome: SubagentTerminal["outcome"], at: number) => {
+		const state = states.get(sessionID)
+		const terminals = subagentTerminals.get(sessionID) ?? []
+		terminals.push({ outcome, at, requestStartedAt: state?.requestStartedAt })
+		subagentTerminals.set(sessionID, terminals)
+		if (state) state.terminalOutcome = outcome
+		// A terminal result supersedes every intermediate error from that request.
+		// Keep the records themselves so later child requests cannot resurrect them.
+		markSubagentNotices(sessionID, "stale")
+	}
+	const latestSubagentTerminal = (sessionID: string) => subagentTerminals.get(sessionID)?.at(-1)
+	const readSessionInfo = async (sessionID: string) => {
+		const lookupSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)])
+		return withSignal(ctx.session.get({ sessionID }), lookupSignal)
+	}
 	const plan = (sessionID: string, state: SessionState, error: unknown, timeout = false) => {
 		if (disposed || state.cancelled || !streamHealthy) return
 		if (state.requestKind !== "primary") return
@@ -239,6 +277,7 @@ export async function setupV2(ctx: Plugin.Context) {
 					state.active = false
 					state.awaitingExecution = false
 					state.recoveryFailed = true
+					markSubagentNotices(sessionID, "final")
 					return
 				}
 				pending = refreshed
@@ -273,6 +312,7 @@ export async function setupV2(ctx: Plugin.Context) {
 				state.active = false
 				state.awaitingExecution = false
 				state.recoveryFailed = true
+				markSubagentNotices(sessionID, "final")
 			}
 		}).finally(() => {
 			state.dispatch = undefined
@@ -286,6 +326,7 @@ export async function setupV2(ctx: Plugin.Context) {
 		state.active = true
 		state.awaitingExecution = false
 		state.recoveryFailed = false
+		state.terminalOutcome = undefined
 		state.requestKind = "primary"
 		state.requestStartedAt = Date.now()
 		const token = Symbol("request")
@@ -297,6 +338,177 @@ export async function setupV2(ctx: Plugin.Context) {
 			if (plan(sessionID, state, undefined, true)) dispatch(sessionID, state, true)
 		}, config.timeout_seconds * 1000)
 		state.timer.unref()
+	}
+	const retryingSubagent = (state: SessionState | undefined) => Boolean(state && !state.cancelled && !state.recoveryFailed && !state.terminalOutcome &&
+		(state.pending || state.dispatch || state.awaitingExecution || (state.active && state.fallback.attemptCount > 0)))
+	const errorNoticePattern = /<background-result\b(?=[^>]*\bkind="subagent")(?=[^>]*\bstate="error")[^>]*>[\s\S]*?<\/background-result>/g
+	const errorNoticeTestPattern = /<background-result\b(?=[^>]*\bkind="subagent")(?=[^>]*\bstate="error")[^>]*>[\s\S]*?<\/background-result>/
+	const anyNoticePattern = /<background-result\b[^>]*>[\s\S]*?<\/background-result>/g
+	const staleNoticeText = "[Stale fallback notice omitted: a later subagent outcome supersedes this retry.]"
+	const messageKey = (message: SessionHooks["context"]["messages"][number], index: number) =>
+		typeof message.id === "string" && message.id ? `id:${message.id}` : `index:${index}`
+	const textWithoutNotices = (text: string) => text.replace(anyNoticePattern, "").trim()
+	const hasNonNoticeContent = (message: SessionHooks["context"]["messages"][number]) => {
+		if (typeof message.content === "string") return Boolean(textWithoutNotices(message.content))
+		if (!Array.isArray(message.content)) return true
+		return message.content.some((part) => part?.type !== "text" || typeof part.text !== "string" || Boolean(textWithoutNotices(part.text)))
+	}
+	const readParentMessageTimes = async (parentSessionID: string) => {
+		const times = new Map<string, number>()
+		try {
+			const lookupSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)])
+			const history = await withSignal(ctx.session.context({ sessionID: parentSessionID }), lookupSignal)
+			for (const message of history) {
+				if (message.id && message.time?.created !== undefined) times.set(message.id, message.time.created)
+			}
+		} catch (error) {
+			logError("V2 subagent notice history read failed", { sessionID: parentSessionID, error: String(error) })
+		}
+		return times
+	}
+	const rewriteFallbackText = async (
+		text: string,
+		parentSessionID: string,
+		noticeKeyPrefix: string,
+		messageID: string | undefined,
+		messageTimes: Map<string, number>,
+		deliveryScope: string,
+		finalSeen: Set<string>,
+		childInfo: Map<string, Awaited<ReturnType<Plugin.Context["session"]["get"]>> | null>,
+	): Promise<string> => {
+		let result = ""
+		let cursor = 0
+		for (const match of text.matchAll(errorNoticePattern)) {
+			result += text.slice(cursor, match.index)
+			cursor = match.index! + match[0].length
+			const notice = match[0]
+			const childSessionID = /\bsessionID="([^"]+)"/.exec(notice)?.[1]
+			if (!childSessionID) { result += notice; continue }
+			const key = `${parentSessionID}:${noticeKeyPrefix}:${match.index}`
+			const state = states.get(childSessionID)
+			const createdAt = messageID ? messageTimes.get(messageID) : undefined
+			let record = subagentNotices.get(key)
+			if (!record) {
+				record = { key, parentSessionID, childSessionID, notice, status: "final", requestStartedAt: state?.requestStartedAt, createdAt }
+				subagentNotices.set(key, record)
+			} else {
+				record.requestStartedAt ??= state?.requestStartedAt
+				record.createdAt ??= createdAt
+			}
+			const omitStale = () => {
+				record!.status = "stale"
+				result += staleNoticeText
+				logInfo("V2 stale subagent error notice omitted", { parentSessionID, childSessionID })
+			}
+			if (record.status === "stale") {
+				omitStale()
+				continue
+			}
+			if (retryingSubagent(state)) {
+				record.status = "retrying"
+				record.requestStartedAt = state!.requestStartedAt
+				const from = state!.pending?.failedModel
+				const to = state!.pending?.newModel ?? state!.fallback.currentModel
+				result += notice
+					.replace(/\bstate="error"/, 'state="running"')
+					.replace(/>[\s\S]*?(<\/background-result>)$/, `>\nModel fallback in progress${from ? ` (${from} -> ${to})` : `; retrying with ${to}`}. The subagent is still running. Do not launch a replacement or repeat its task; wait for the final result.\n$1`)
+				logInfo("V2 subagent fallback notice rewritten", { parentSessionID, childSessionID, from, to })
+				continue
+			}
+			const terminal = latestSubagentTerminal(childSessionID)
+			if (terminal && createdAt !== undefined && createdAt < terminal.at) {
+				omitStale()
+				continue
+			}
+			if (record.status === "retrying") {
+				const requestTerminal = subagentTerminals.get(childSessionID)?.find((entry) => entry.requestStartedAt === record.requestStartedAt)
+				if (requestTerminal || state?.terminalOutcome === "succeeded") {
+					omitStale()
+					continue
+				}
+				if (state?.terminalOutcome === "failed" || state?.terminalOutcome === "interrupted") {
+					record.status = "final"
+				} else {
+					let info = childInfo.get(childSessionID)
+					if (info === undefined) {
+						try {
+							info = await readSessionInfo(childSessionID)
+						} catch (error) {
+							logError("V2 subagent notice state read failed", { sessionID: childSessionID, error: String(error) })
+							info = null
+						}
+						childInfo.set(childSessionID, info)
+					}
+					if (info?.outcome === "succeeded") {
+						omitStale()
+						continue
+					}
+					if (info?.outcome === "failed" || info?.outcome === "interrupted") record.status = "final"
+					else {
+						// Fail open when the host cannot prove a terminal outcome. Hiding a
+						// final error is worse than briefly showing an old retry notice.
+						result += notice
+						continue
+					}
+				}
+			}
+			if (state?.terminalOutcome === "succeeded" && createdAt === undefined) {
+				omitStale()
+				continue
+			}
+			if (!state && !terminal) {
+				let info = childInfo.get(childSessionID)
+				if (info === undefined) {
+					try {
+						info = await readSessionInfo(childSessionID)
+					} catch (error) {
+						logError("V2 subagent notice state read failed", { sessionID: childSessionID, error: String(error) })
+						info = null
+					}
+					childInfo.set(childSessionID, info)
+				}
+				if (info?.outcome === "succeeded") {
+					omitStale()
+					continue
+				}
+			}
+			const deliveryKey = `${deliveryScope}:${childSessionID}:${record.requestStartedAt ?? state?.requestStartedAt ?? "unknown"}:${notice}`
+			if (finalSeen.has(deliveryKey)) {
+				result += "[Duplicate subagent notice omitted.]"
+				continue
+			}
+			finalSeen.add(deliveryKey)
+			result += notice
+		}
+		return result + text.slice(cursor)
+	}
+	const rewriteFallbackNotices = async (messages: SessionHooks["context"]["messages"], parentSessionID: string) => {
+		const hasErrorNotice = messages.some((message) => {
+			if (message.role !== "user" && message.role !== "tool") return false
+			if (typeof message.content === "string") return errorNoticeTestPattern.test(message.content)
+			return Array.isArray(message.content) && message.content.some((part) => part?.type === "text" && typeof part.text === "string" && errorNoticeTestPattern.test(part.text))
+		})
+		if (!hasErrorNotice) return
+		const messageTimes = await readParentMessageTimes(parentSessionID)
+		const finalSeen = new Set<string>()
+		const childInfo = new Map<string, Awaited<ReturnType<Plugin.Context["session"]["get"]>> | null>()
+		let deliveryScope = "initial"
+		for (const [messageIndex, message] of messages.entries()) {
+			if (message.role !== "user" && message.role !== "tool") continue
+			const key = messageKey(message, messageIndex)
+			if (hasNonNoticeContent(message)) deliveryScope = key
+			if (typeof message.content === "string") {
+				const rewritten = await rewriteFallbackText(message.content, parentSessionID, key, message.id, messageTimes, deliveryScope, finalSeen, childInfo)
+				if (rewritten !== message.content) (message as { content: unknown }).content = rewritten
+				continue
+			}
+			if (!Array.isArray(message.content)) continue
+			for (const [partIndex, part] of message.content.entries()) {
+				if (part?.type !== "text" || typeof part.text !== "string") continue
+				const rewritten = await rewriteFallbackText(part.text, parentSessionID, `${key}:part:${partIndex}`, message.id, messageTimes, deliveryScope, finalSeen, childInfo)
+				if (rewritten !== part.text) part.text = rewritten
+			}
+		}
 	}
 
 	const retry = (event: SessionHooks["retry"]) => {
@@ -387,7 +599,10 @@ export async function setupV2(ctx: Plugin.Context) {
 			if (plan(sessionID, state, event.data.error)) dispatch(sessionID, state)
 			else {
 				state.ownedExecution = false
-				if (!state.dispatch) clearPending(state)
+				if (!state.dispatch) {
+					clearPending(state)
+					if (state.requestKind === "primary") recordSubagentTerminal(sessionID, "failed", event.created)
+				}
 			}
 		} else if (event.type === "session.execution.interrupted" || event.type === "session.deleted") {
 			if (event.type === "session.execution.interrupted" && state.expectedInterrupts > 0) {
@@ -401,6 +616,7 @@ export async function setupV2(ctx: Plugin.Context) {
 			state.awaitingExecution = false
 			clearPending(state)
 			state.pendingReady = false
+			if (state.requestKind === "primary") recordSubagentTerminal(sessionID, "interrupted", event.created)
 			if (event.type === "session.deleted") states.delete(sessionID)
 		} else if (event.type === "session.idle" || event.type === "session.execution.succeeded") {
 			// The old execution's idle can arrive after fallback admission.
@@ -412,6 +628,7 @@ export async function setupV2(ctx: Plugin.Context) {
 			state.pendingReady = false
 			state.expectedInterrupts = 0
 			state.ownedExecution = false
+			if (event.type === "session.execution.succeeded" && state.requestKind === "primary") recordSubagentTerminal(sessionID, "succeeded", event.created)
 		} else if (event.type === "session.compaction.failed") {
 			// Compaction recovery injects a summary through its own hook;
 			// never continue a failed compaction as an ordinary prompt.
@@ -462,11 +679,26 @@ export async function setupV2(ctx: Plugin.Context) {
 					const state = states.get(sessionID)
 					return Boolean(state && !state.cancelled && (state.pending || state.dispatch || state.fallback.attemptCount > 0 || (state.active && chain(state.agent).length)))
 				},
-				async waitForFallback(sessionID, signal) {
+				async waitForFallback(sessionID, signal, notBeforeMs) {
 					const abort = AbortSignal.any([signal, controller.signal])
 					while (!abort.aborted) {
 						const state = states.get(sessionID)
-						if (!state || state.cancelled || state.recoveryFailed || disposed) return
+						if (state?.cancelled || state?.recoveryFailed || disposed) return
+						if (!state) {
+							const current = await withSignal(ctx.session.get({ sessionID }), abort)
+							if (current.outcome && current.time.idle !== undefined && current.time.idle >= (notBeforeMs ?? 0)) return
+							try { await sleep(50, undefined, { signal: abort }) } catch { return }
+							continue
+						}
+						// A follow-up can be admitted while the session still exposes the
+						// previous outcome. Wait for the new context hook (or a new terminal
+						// outcome) instead of returning that stale result to the parent.
+						if (notBeforeMs !== undefined && !state.active && (state.requestStartedAt ?? 0) < notBeforeMs) {
+							const current = await withSignal(ctx.session.get({ sessionID }), abort)
+							if (current.outcome && current.time.idle !== undefined && current.time.idle >= notBeforeMs) return
+							try { await sleep(50, undefined, { signal: abort }) } catch { return }
+							continue
+						}
 						if (!state.pending && !state.dispatch && !state.awaitingExecution) {
 							const current = await withSignal(ctx.session.get({ sessionID }), abort)
 							// Check ownership again: another failure may have queued a
@@ -487,6 +719,11 @@ export async function setupV2(ctx: Plugin.Context) {
 		}
 		registrations.push(await ctx.session.hook("context", async (event) => {
 			if (disposed || compaction?.isInternal(event.sessionID)) return
+			if (config.foreground_task_fallback) {
+				try { await rewriteFallbackNotices(event.messages, event.sessionID) } catch (error) {
+					logError("V2 subagent fallback notice rewrite failed", { sessionID: event.sessionID, error: String(error) })
+				}
+			}
 			if (states.get(event.sessionID)?.parentCancelled) {
 				void ctx.session.interrupt({ sessionID: event.sessionID, resume: false }).catch((error) => {
 					if (!disposed) logError("V2 cancelled child interrupt failed", { sessionID: event.sessionID, error: String(error) })
@@ -554,7 +791,13 @@ export async function setupV2(ctx: Plugin.Context) {
 	})()
 	const cleanupInterval = setInterval(() => {
 		for (const [id, state] of states) {
-			if (!state.active && !state.awaitingExecution && !state.dispatch && !state.timer && Date.now() - state.lastAccess > 30 * 60 * 1000) states.delete(id)
+			if (!state.active && !state.awaitingExecution && !state.dispatch && !state.timer && Date.now() - state.lastAccess > 30 * 60 * 1000) {
+				states.delete(id)
+				for (const [key, notice] of subagentNotices) {
+					if (notice.parentSessionID === id) subagentNotices.delete(key)
+				}
+				if (![...subagentNotices.values()].some((notice) => notice.childSessionID === id)) subagentTerminals.delete(id)
+			}
 		}
 	}, 5 * 60 * 1000)
 	cleanupInterval.unref()
@@ -568,6 +811,8 @@ export async function setupV2(ctx: Plugin.Context) {
 		clearInterval(cleanupInterval)
 		for (const state of states.values()) { state.cancelled = true; clearTimer(state) }
 		states.clear()
+		subagentNotices.clear()
+		subagentTerminals.clear()
 		await Promise.all(registrations.map((registration) => registration.dispose()))
 	}
 }

@@ -14,8 +14,10 @@ export interface FallbackPluginConfig {
 	timeout_seconds?: number
 	notify_on_fallback?: boolean
 	fallback_models?: string | string[]
-	/** Replace the foreground task tool with a plugin-owned execution loop.
-	 *  Enabled by default; set false to use OpenCode's native task tool. */
+	/** Rewrite intermediate native subagent errors as fallback-in-progress
+	 *  notices and omit stale duplicates after recovery. Final failures pass
+	 *  through. Where supported, new background calls use archived parentless
+	 *  children; native child resumes keep host-owned delivery. Set false for raw notices. */
 	foreground_task_fallback?: boolean
 	/** V2 only: keep compaction on the session model when false. */
 	compaction_fallback?: boolean

@@ -1,10 +1,14 @@
 import { describe, test, expect } from "bun:test"
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import {
 	mergeAgentConfigs,
 	readFallbackModels,
 	resolveAgentForSession,
 	getFallbackModelsForSession,
 	normalizeFallbackModelsField,
+	readSubagentDepth,
 } from "./config-reader"
 
 describe("config-reader", () => {
@@ -637,6 +641,33 @@ describe("config-reader", () => {
 				// agents["opus"] is undefined, so falls through
 				expect(result).toEqual([])
 			})
+		})
+	})
+
+	describe("#given readSubagentDepth", () => {
+		test("#then defaults to one and applies global, project, and .opencode overrides in order", () => {
+			const root = mkdtempSync(join(tmpdir(), "opencode-depth-test-"))
+			const previous = process.env.XDG_CONFIG_HOME
+			try {
+				const configHome = join(root, "config")
+				const project = join(root, "project")
+				mkdirSync(join(configHome, "opencode"), { recursive: true })
+				mkdirSync(join(project, ".opencode"), { recursive: true })
+				process.env.XDG_CONFIG_HOME = configHome
+				expect(readSubagentDepth(project)).toBe(1)
+				writeFileSync(join(configHome, "opencode", "opencode.json"), JSON.stringify({ experimental: { subagent_depth: 2 } }))
+				expect(readSubagentDepth(project)).toBe(2)
+				writeFileSync(join(project, "opencode.jsonc"), '{ "experimental": { "subagent_depth": 3 } }')
+				expect(readSubagentDepth(project)).toBe(3)
+				writeFileSync(join(project, ".opencode", "opencode.json"), JSON.stringify({ experimental: { subagent_depth: 4 } }))
+				expect(readSubagentDepth(project)).toBe(4)
+				writeFileSync(join(project, ".opencode", "opencode.json"), JSON.stringify({ experimental: { subagent_depth: -1 } }))
+				expect(readSubagentDepth(project)).toBe(3)
+			} finally {
+				if (previous === undefined) delete process.env.XDG_CONFIG_HOME
+				else process.env.XDG_CONFIG_HOME = previous
+				rmSync(root, { recursive: true, force: true })
+			}
 		})
 	})
 })

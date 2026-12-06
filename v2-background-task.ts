@@ -3,7 +3,7 @@ import type { V2ForegroundTaskFallback } from "./v2-foreground-task"
 import { logError } from "./logger"
 
 /** Captured by this imported module, rather than inferred from files on disk. */
-export const BACKGROUND_RUNTIME = Object.freeze({ revision: "final-outcome-v2", moduleID: crypto.randomUUID() })
+export const BACKGROUND_RUNTIME = Object.freeze({ revision: "final-outcome-v4", moduleID: crypto.randomUUID() })
 
 export type NativeSubagentOutput = {
 	sessionID: string
@@ -19,6 +19,9 @@ export type NativeToolResult = {
 
 export type NativeToolContext = {
 	sessionID: string
+	agent?: string
+	messageID?: string
+	id?: string
 	signal: AbortSignal
 	progress: (update: Record<string, unknown>) => Promise<void>
 }
@@ -230,6 +233,21 @@ export async function readV2ForegroundSubagentOutput(
 	return undefined
 }
 
+/** Return the latest assistant error without exposing reasoning or older attempts. */
+export async function readV2ForegroundSubagentError(
+	ctx: Plugin.Context,
+	sessionID: string,
+): Promise<string | undefined> {
+	const messages = await ctx.session.context({ sessionID })
+	for (const message of [...messages].reverse()) {
+		if (message.type !== "assistant" || !message.error) continue
+		const error = message.error as { message?: unknown }
+		if (typeof error.message === "string" && error.message.trim()) return error.message
+		try { return JSON.stringify(error) } catch { return String(error) }
+	}
+	return undefined
+}
+
 function stringField(input: unknown, key: string): string | undefined {
 	const value = (input as Record<string, unknown> | undefined)?.[key]
 	return typeof value === "string" ? value : undefined
@@ -237,7 +255,9 @@ function stringField(input: unknown, key: string): string | undefined {
 
 function cancelChild(ctx: Plugin.Context, coordination: V2ForegroundTaskFallback, child: string) {
 	coordination.cancelFallback(child)
-	void ctx.session.interrupt({ sessionID: child, resume: false }).catch(() => {})
+	void ctx.session.interrupt({ sessionID: child, resume: false }).catch((error) => {
+		logError("V2 background subagent interrupt failed", { sessionID: child, error: String(error) })
+	})
 }
 
 /**
