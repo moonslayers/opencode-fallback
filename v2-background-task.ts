@@ -188,8 +188,11 @@ export async function startBackgroundSubagent(
 	const child = handoff.sessionID
 	const description = stringField(input, "description")
 	const agent = stringField(input, "agent") ?? null
-	let nativeChild = false
-	try { nativeChild = Boolean((await ctx.session.get({ sessionID: child })).parentID) } catch {}
+	// Default to native (host-owned) delivery: only a confirmed parentless
+	// child may use the plugin's own synthetic delivery. A read failure or
+	// missing parentID confirmation must never trigger synthetic delivery.
+	let nativeChild = true
+	try { nativeChild = Boolean((await ctx.session.get({ sessionID: child })).parentID) } catch { nativeChild = true }
 	// Native parented children keep host-owned background-result delivery.
 	if (!nativeChild) {
 		const notificationID = `msg_${crypto.randomUUID().replace(/-/g, "")}`

@@ -8,20 +8,14 @@
 | Resume a native child with `parentID` | OpenCode native subagent job | One native `<background-result>` |
 | Host without native background support | OpenCode native subagent job | Native delivery |
 
-`shouldUseNativeBackground` uses the existing child's `parentID` as the ownership signal. A native child is not reparented or archived to force plugin delivery, because archiving does not suppress the host's background-result report.
-
-## Owned child archival
-
-`archiveOwnedChild` uses a narrow compatibility type for `session.update({ archived: true })`, then reads the session back and requires `time.archived`. If the update is rejected or silently ignored, the incomplete child is removed before the prompt starts. A resumed parentless owned child is re-archived if necessary.
-
-The host capability gate keeps older hosts on native background behavior instead of attempting an owned child that cannot be hidden from main-session history.
+Ownership is read from the existing child's `parentID`: a child that retains `parentID` executes and delivers natively, and it is never reparented or archived to force plugin delivery, because archiving does not suppress the host's background-result report. If reading `parentID` fails or is ambiguous, the native default applies (fail closed): treat the child as native and never synthesize an outcome for it.
 
 ## Execution and result flow
 
-- `runOwnedBackgroundSubagent` creates or resumes the parentless child, reports progress, prompts it, waits for fallback, and returns a completed native-shaped result.
-- `startBackgroundSubagent` hands off as soon as the child session is reported and schedules final delivery.
-- `finalOutcome` returns no plugin delivery when the native run reports `status: "running"`, because the host owns that job's notification.
-- Plugin-owned runs return a completed result, so the plugin sends one synthetic outcome with a stable per-call ID.
+- All subagents retain `parentID` and use native execution.
+- No parentless children are created; no archival for subagents.
+- Intermediate host error/cancelled reports are rewritten in the model context while fallback is active.
+- There is a single final native background-result delivery; no synthetic delivery for native children.
 
 ## Preserved behavior
 
@@ -32,4 +26,3 @@ Permission assertions, agent validation, model overrides, inherited permissions,
 - Do not archive a native resumed child and assume that removes duplicate delivery; `parentID` controls host reporting.
 - Do not schedule both native and synthetic delivery for the same call.
 - Do not treat a successful `session.update` response as proof that the field was persisted.
-- Do not create an owned child before knowing the host can archive it.

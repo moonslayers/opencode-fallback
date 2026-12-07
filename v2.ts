@@ -341,8 +341,8 @@ export async function setupV2(ctx: Plugin.Context) {
 	}
 	const retryingSubagent = (state: SessionState | undefined) => Boolean(state && !state.cancelled && !state.recoveryFailed && !state.terminalOutcome &&
 		(state.pending || state.dispatch || state.awaitingExecution || (state.active && state.fallback.attemptCount > 0)))
-	const errorNoticePattern = /<background-result\b(?=[^>]*\bkind="subagent")(?=[^>]*\bstate="error")[^>]*>[\s\S]*?<\/background-result>/g
-	const errorNoticeTestPattern = /<background-result\b(?=[^>]*\bkind="subagent")(?=[^>]*\bstate="error")[^>]*>[\s\S]*?<\/background-result>/
+	const errorNoticePattern = /<background-result\b(?=[^>]*\bkind="subagent")(?=[^>]*\bstate="(error|cancelled)")[^>]*>[\s\S]*?<\/background-result>/g
+	const errorNoticeTestPattern = /<background-result\b(?=[^>]*\bkind="subagent")(?=[^>]*\bstate="(error|cancelled)")[^>]*>[\s\S]*?<\/background-result>/
 	const anyNoticePattern = /<background-result\b[^>]*>[\s\S]*?<\/background-result>/g
 	const staleNoticeText = "[Stale fallback notice omitted: a later subagent outcome supersedes this retry.]"
 	const messageKey = (message: SessionHooks["context"]["messages"][number], index: number) =>
@@ -410,7 +410,7 @@ export async function setupV2(ctx: Plugin.Context) {
 				const from = state!.pending?.failedModel
 				const to = state!.pending?.newModel ?? state!.fallback.currentModel
 				result += notice
-					.replace(/\bstate="error"/, 'state="running"')
+					.replace(/\bstate="(error|cancelled)"/, 'state="running"')
 					.replace(/>[\s\S]*?(<\/background-result>)$/, `>\nModel fallback in progress${from ? ` (${from} -> ${to})` : `; retrying with ${to}`}. The subagent is still running. Do not launch a replacement or repeat its task; wait for the final result.\n$1`)
 				logInfo("V2 subagent fallback notice rewritten", { parentSessionID, childSessionID, from, to })
 				continue
@@ -466,6 +466,16 @@ export async function setupV2(ctx: Plugin.Context) {
 						info = null
 					}
 					childInfo.set(childSessionID, info)
+				}
+				const busy = (info as any)?.time?.busy
+				const idle = info?.time?.idle
+				const active = busy !== undefined && (idle === undefined || busy > idle)
+				if (active) {
+					result += notice
+						.replace(/\bstate="(error|cancelled)"/, 'state="running"')
+						.replace(/>[\s\S]*?(<\/background-result>)$/, `>\nModel fallback in progress. The subagent is still running. Do not launch a replacement or repeat its task; wait for the final result.\n$1`)
+					logInfo("V2 subagent fallback notice rewritten", { parentSessionID, childSessionID })
+					continue
 				}
 				if (info?.outcome === "succeeded") {
 					omitStale()

@@ -21,7 +21,7 @@ A TTFT-interrupted primary emits a cancellation notice rather than a retryable e
 
 ## Native background assertions
 
-Background scenarios verify the child retains `parentID`, no plugin-owned child is created or archived, and exactly one native `<background-result>` delivery. Exhaustion and cancellation each deliver one final native outcome. No synthetic `<subagent>` is sent to the parent.
+Background scenarios verify the child retains `parentID`, no plugin-created parentless child appears, and exactly one native `<background-result>` delivery. Exhaustion and cancellation each deliver one final native outcome. The "no synthetic `<subagent>`" assertion applies to these native parented scenarios; a synthetic `<subagent>` can only appear for a confirmed parentless legacy child.
 
 ## Native resume assertions
 

@@ -21,19 +21,22 @@ Terminal events are recorded only for primary requests so title, generation, or 
 
 ## Rewrite decisions
 
-1. A notice for a retrying child becomes `state="running"` with a no-relaunch instruction.
+1. An intermediate `error` or `cancelled` notice for a retrying child becomes `state="running"` with a no-relaunch instruction; only the terminal notice keeps its own state.
 2. A stale notice becomes a short placeholder.
 3. A final notice passes through unchanged.
 4. An exact duplicate final notice is omitted only when it belongs to the same delivery scope and child request.
 
 `requestStartedAt` separates repeated use of the same child. `deliveryScope` separates explicit parent turns. Stable message IDs and parent-session timestamps distinguish old intermediate notices from a later terminal notice; message/part position is only a fallback when IDs are absent.
 
+## Reload inference
+
+After a reload that loses in-memory notice state, infer child activity from session metadata instead of assuming a terminal outcome: the child is busy when `busy` is defined and (`idle` is absent or `busy` > `idle`), and any other shape counts as idle. If `session.get` fails or times out, fail open and leave the notice as-is rather than hiding or inventing a result.
+
 ## Pitfalls
 
 - Do not clear stale records when a child starts another request.
 - Do not use one history-wide `Set<string>` for duplicate detection.
 - Do not treat `session.idle` after `session.execution.failed` as recovery.
-- If session reads fail or time out, fail open for final errors rather than hiding them.
 - Keep notice keys scoped by parent session to avoid collisions when message IDs are unavailable.
 
 ## Regression coverage

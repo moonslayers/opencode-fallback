@@ -743,6 +743,35 @@ describe("setupV2 native subagent fallback notices", () => {
 		expect(text).not.toContain("rate limit")
 	})
 
+	test("rewrites an intermediate native cancelled notice into a fallback-in-progress notice", async () => {
+		const f = await fixture({ fallback_models: ["backup/b"], timeout_seconds: 0 })
+		await invokeContext(f, "child", "build", original)
+		failure(f, "child")
+		await until(() => f.prompts.length === 1, "fallback admission")
+		const notice = '<background-result state="cancelled" kind="subagent" sessionID="child" description="task">\ncancelled\n</background-result>'
+		const event = contextWithMessages("parent", [{ role: "user", content: [{ type: "text", text: notice }] }])
+		await f.callbacks.get("context")!(event)
+		const text = (event.messages[0] as any).content[0].text
+		expect(text).toContain('state="running"')
+		expect(text).toContain("Model fallback in progress")
+	})
+
+	test("leaves a final native cancelled notice untouched when fallback is exhausted", async () => {
+		const f = await fixture({ fallback_models: ["backup/b"], max_fallback_attempts: 1, timeout_seconds: 0 })
+		await invokeContext(f, "child", "build", original)
+		failure(f, "child")
+		await until(() => f.prompts.length === 1, "fallback admission")
+		await settle(20)
+		await invokeContext(f, "child", "build", backupB)
+		failure(f, "child", "backup-message")
+		await settle(20)
+		f.override("get", () => ({ outcome: "failed", time: { idle: Date.now() } }))
+		const notice = '<background-result kind="subagent" sessionID="child" state="cancelled" description="task">\nfinal cancelled\n</background-result>'
+		const event = contextWithMessages("parent", [{ role: "user", content: notice }])
+		await f.callbacks.get("context")!(event)
+		expect((event.messages[0] as any).content).toBe(notice)
+	})
+
 	test("leaves native notices untouched when foreground_task_fallback is disabled", async () => {
 		const f = await fixture({ foreground_task_fallback: false, fallback_models: ["backup/b"], timeout_seconds: 0 })
 		await invokeContext(f, "child", "build", original)

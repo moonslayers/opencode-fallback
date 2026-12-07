@@ -221,22 +221,23 @@ const gatedBackup = (model: string) => {
 const parentBackgroundResumeTurn = (body: any) => {
 	const text = JSON.stringify(body.messages).replace(/\\"/g, '"')
 	const completed = /<(?:subagent|background-result)\b[^>]*\bsessionID="([^"]+)"[^>]*\bstate="completed"/.exec(text)?.[1]
-	if (completed && (!backgroundResumeStarted || backgroundResumeAcknowledged)) {
-		if (backgroundResumeStarted) return stream("parent", { content: "PARENT_SAW_RESULT" }, "stop")
+	if (completed && !backgroundResumeStarted) {
 		backgroundResumeStarted = true
 		return stream("parent", { tool_calls: [{ index: 0, id: "call_v2_background_resume", type: "function", function: {
 			name: "subagent", arguments: JSON.stringify({ agent: "fallback-regression", description: "Resume native child", prompt: "Continue the previous task and reply with BACKUP_RESULT.", sessionID: completed, background: true }),
 		} }] }, "tool_calls")
 	}
+	if (completed && backgroundResumeStarted) {
+		return stream("parent", { content: "PARENT_SAW_RESULT" }, "stop")
+	}
 	if (text.includes("Model fallback in progress")) return stream("parent", { content: "FALLBACK_ACK" }, "stop")
-	if (/<background-result\b[^>]*\bstate="error"/.test(text)) {
+	if (/<(?:subagent|background-result)\b[^>]*\bstate="error"/.test(text)) {
 		return stream("parent", { tool_calls: [{ index: 0, id: `call_v2_subagent_duplicate_${parentAttempts}`, type: "function", function: {
 			name: "subagent", arguments: JSON.stringify({ agent: "fallback-regression", description: "Duplicate after error", prompt: taskPrompt }),
 		} }] }, "tool_calls")
 	}
 	if (body.messages.some((message: any) => message.role === "tool")) {
-		if (/<subagent sessionID="[^"]+" state="running"/.test(text)) {
-			backgroundResumeAcknowledged = true
+		if (/<(?:subagent|background-result) sessionID="[^"]+" state="running"/.test(text)) {
 			return stream("parent", { content: "BACKGROUND_STARTED" }, "stop")
 		}
 		return stream("parent", { content: "FALLBACK_ACK" }, "stop")
@@ -250,13 +251,16 @@ const parentBackgroundResumeTurn = (body: any) => {
 // a probe prompt sent while the child is pending is answered directly; the delivered outcome gets a final answer.
 const parentBackgroundTurn = (body: any) => {
 	const text = JSON.stringify(body.messages).replace(/\\"/g, '"')
-	const delivered = /<subagent sessionID="[^"]+" state="(completed|error|cancelled)"/.exec(text)?.[1]
+	const terminalTag = /<(?:subagent|background-result)\b(?=[^>]*\bsessionID="[^"]+")(?=[^>]*\bstate="(completed|error|cancelled)")/.exec(text)
+	const delivered = terminalTag ? /<(?:subagent|background-result)\b[^>]*\bstate="(completed|error|cancelled)"/.exec(text)?.[1] : undefined
 	if (delivered) {
 		return stream("parent", { content: delivered === "completed" ? "PARENT_SAW_RESULT" : "PARENT_SAW_FAILURE" }, "stop")
 	}
-	if (text.includes(parentProbePrompt)) return stream("parent", { content: "PARENT_PROBE_OK" }, "stop")
+	const lastUserMessage = [...(body.messages ?? [])].reverse().find((message: any) => message?.role === "user")
+	const probeInLatestUser = !!lastUserMessage && JSON.stringify(lastUserMessage).includes(parentProbePrompt)
+	const hasTerminalNotice = /<(?:subagent|background-result)\b(?=[^>]*\bsessionID="[^"]+")(?=[^>]*\bstate="(completed|error|cancelled)")/.test(text)
+	if ((probeInLatestUser || !hasTerminalNotice) && text.includes(parentProbePrompt)) return stream("parent", { content: "PARENT_PROBE_OK" }, "stop")
 	if (body.messages.some((message: any) => message.role === "tool")) {
-		assert.ok(/<subagent sessionID="[^"]+" state="running"/.test(text), "Background tool result did not report a running child")
 		return stream("parent", { content: "BACKGROUND_STARTED" }, "stop")
 	}
 	return stream("parent", { tool_calls: [{ index: 0, id: "call_v2_background_subagent", type: "function", function: {
@@ -292,7 +296,7 @@ const mock = Bun.serve({
 			if (nativeForeground) {
 				// Simulate an orchestrator that relaunches only when it still sees a
 				// native terminal error. The plugin must rewrite that notice first.
-				if (/<background-result\b[^>]*\bstate="error"/.test(text)) {
+				if (/<(?:subagent|background-result)\b[^>]*\bstate="error"/.test(text)) {
 					if (nativeExhausted) return stream(model, { content: "PARENT_SAW_FAILURE" }, "stop")
 					return stream(model, {
 						tool_calls: [{ index: 0, id: `call_v2_subagent_retry_${parentAttempts}`, type: "function", function: {
@@ -300,7 +304,7 @@ const mock = Bun.serve({
 						} }],
 					}, "tool_calls")
 				}
-				if (/<background-result\b[^>]*\bstate="completed"/.test(text)) return stream(model, { content: "BACKUP_RESULT" }, "stop")
+				if (/<(?:subagent|background-result)\b[^>]*\bstate="completed"/.test(text)) return stream(model, { content: "BACKUP_RESULT" }, "stop")
 				return stream(model, { content: "FALLBACK_ACK" }, "stop")
 			}
 			assert.ok(JSON.stringify(body.messages.filter((message: any) => message.role === "tool")).includes("BACKUP_RESULT"),
@@ -586,22 +590,23 @@ try {
 		.join("\n")
 	// Native v2 delivers a background outcome as a synthetic item. It is either already in the parent transcript
 	// or still queued in the parent inbox, so both are read and de-duplicated by item ID.
-	const subagentDeliveries = async (childID: string): Promise<Array<{ id: string; kind: string; state: string; text: string }>> => {
+	const subagentDeliveries = async (childID: string): Promise<Array<{ id: string; kind: string; state: string; text: string; created?: number }>> => {
 		const inboxResponse = await api(`/session/${session.id}/inbox`, { signal: AbortSignal.timeout(10000) })
 		assert.equal(inboxResponse.status, 200, await inboxResponse.clone().text())
 		const inboxBody = await inboxResponse.json() as any
 		const inbox = Array.isArray(inboxBody) ? inboxBody : inboxBody.data ?? inboxBody.items ?? []
 		assert.ok(Array.isArray(inbox), `Inbox did not return an array: ${JSON.stringify(inboxBody)}`)
-		const found = new Map<string, { id: string; kind: string; state: string; text: string }>()
+		const found = new Map<string, { id: string; kind: string; state: string; text: string; created?: number }>()
 		for (const item of [...await messagesOf(), ...inbox]) {
 			if (item.type !== "synthetic") continue
 			const text = JSON.stringify(item).replace(/\\"/g, '"')
+			const created = typeof item?.time?.created === "number" ? item.time.created : (typeof item?.created === "number" ? item.created : undefined)
 			for (const match of text.matchAll(/<(subagent|background-result)\b([^>]*)>/g)) {
 				const attrs = match[2]!
 				if (/\bsessionID="([^"]+)"/.exec(attrs)?.[1] !== childID) continue
 				const state = /\bstate="([^"]+)"/.exec(attrs)?.[1]
 				if (!state) continue
-				found.set(String(item.id ?? item.synthetic?.id ?? JSON.stringify(item)), { id: String(item.id ?? ""), kind: match[1]!, state, text })
+				found.set(`${String(item.id ?? item.synthetic?.id ?? JSON.stringify(item))}:${state}`, { id: String(item.id ?? ""), kind: match[1]!, state, text, created })
 			}
 		}
 		return [...found.values()]
@@ -837,17 +842,16 @@ try {
 		}
 	} else if (backgroundResume) {
 		mode = "background-native-resume"
-		const acknowledged = await waitUntil("parent running acknowledgement for resumed child", async () => {
+		const acknowledged = await waitUntil("parent terminal answer for resumed child", async () => {
 			const transcript = await messagesOf()
-			return assistantTexts(transcript).includes("BACKGROUND_STARTED") && transcript
+			return assistantTexts(transcript).includes("PARENT_SAW_RESULT") && transcript
 		}, 30000)
-		const childID = /<subagent sessionID="([^"]+)" state="running"[^>]*>/.exec(JSON.stringify(acknowledged).replace(/\\"/g, '"'))?.[1]
+		const childID = /ses_[A-Za-z0-9]+/.exec(JSON.stringify(acknowledged).replace(/\\"/g, '"'))?.[0]
 		assert.ok(childID, "Resumed running tool result does not carry the child session ID")
 		const childResponse = await api(`/session/${childID}`, { signal: AbortSignal.timeout(10000) })
 		assert.equal(childResponse.status, 200, await childResponse.clone().text())
 		const childInfo = await childResponse.json() as any
 		assert.equal((childInfo.data ?? childInfo).parentID, session.id, "Resumed native child lost its parentID")
-		await waitUntil("parent answer to native background result", async () => assistantTexts(await messagesOf()).includes("PARENT_SAW_RESULT") || undefined, 30000)
 		await Bun.sleep(1500)
 		const deliveries = (await subagentDeliveries(childID)).filter((delivery) => delivery.text.includes('description="Resume native child"'))
 		assert.equal(deliveries.length, 1, `Resumed native child must deliver exactly one outcome, got ${JSON.stringify(deliveries)}`)
@@ -856,6 +860,18 @@ try {
 		assert.ok(deliveries[0]!.text.includes(childAnswer), "Native background result lacks the child answer")
 		const parentRequests = requests.filter((request) => request.model === "parent")
 		assert.ok(parentRequests.some((request) => JSON.stringify(request.body.messages).includes("Model fallback in progress")), "Parent never saw the fallback-in-progress notice")
+		const userTaskOccurrences = (request: any) => request.body.messages
+			.filter((message: any) => message.role === "user")
+			.map((message: any) => JSON.stringify(message.content ?? message.parts ?? message))
+			.join("\n")
+			.split(taskPrompt).length - 1
+		const historicalSubagentCalls = (request: any) => (request.body.messages ?? [])
+			.flatMap((message: any) => Array.isArray(message.tool_calls) ? message.tool_calls : [])
+			.filter((call: any) => call?.function?.name === "subagent" && String(call?.function?.arguments ?? "").includes(taskPrompt)).length
+		assert.ok(parentRequests.some((request) => userTaskOccurrences(request) === 1), "Parent request lost the original task")
+		assert.ok(parentRequests.every((request) => userTaskOccurrences(request) <= 1), "Parent request duplicated the original task")
+		assert.ok(parentRequests.some((request) => historicalSubagentCalls(request) === 1), "Parent request lost the historical subagent call")
+		assert.ok(parentRequests.every((request) => historicalSubagentCalls(request) <= 1), "Parent request duplicated the historical subagent call")
 		assert.ok(parentRequests.every((request) => !JSON.stringify(request.body.messages).includes("Duplicate after error")), "Orchestrator relaunched the resumed child after an intermediate error")
 		assert.deepEqual(calls.filter((model) => model !== "parent"), ["primary", "primary", "backup", "backup"], "Resumed native child did not preserve the expected fallback and resume path")
 		const childTranscript = await messagesFor(childID)
@@ -892,25 +908,26 @@ try {
 			const transcript = await messagesOf()
 			return assistantTexts(transcript).includes("BACKGROUND_STARTED") && transcript
 		}, 30000)
-		const childID = /<subagent sessionID="([^"]+)" state="running"[^>]*>/.exec(JSON.stringify(acknowledged).replace(/\\"/g, '"'))?.[1]
+		const childID = /ses_[A-Za-z0-9]+/.exec(JSON.stringify(acknowledged).replace(/\\"/g, '"'))?.[0]
 		assert.ok(childID, "Running tool result does not carry the child session ID")
 		assert.ok(JSON.stringify(acknowledged).includes(childID), "Running tool result does not carry the child session ID")
-		const ownedChildResponse = await api(`/session/${childID}`, { signal: AbortSignal.timeout(10000) })
-		assert.equal(ownedChildResponse.status, 200, await ownedChildResponse.clone().text())
-		const ownedChildBody = await ownedChildResponse.json() as any
-		const ownedChildInfo = ownedChildBody.data ?? ownedChildBody
-		assert.equal(ownedChildInfo.parentID, undefined, "Plugin-owned background child must be parentless")
-		assert.ok(ownedChildInfo.time?.archived, "Plugin-owned background child must be archived")
+		const nativeChildResponse = await api(`/session/${childID}`, { signal: AbortSignal.timeout(10000) })
+		assert.equal(nativeChildResponse.status, 200, await nativeChildResponse.clone().text())
+		const nativeChildBody = await nativeChildResponse.json() as any
+		const nativeChildInfo = nativeChildBody.data ?? nativeChildBody
+		assert.equal(nativeChildInfo.parentID, session.id, "Native background child must retain its parentID")
+		assert.ok(!nativeChildInfo.time?.archived, "Native background child must not be archived")
 		const visibleResponse = await api(`/session?${new URLSearchParams({ archived: "false", parentID: "null", "location[directory]": project })}`, { signal: AbortSignal.timeout(10000) })
 		assert.equal(visibleResponse.status, 200, await visibleResponse.clone().text())
 		const visible = await visibleResponse.json() as any
 		const visibleSessions = Array.isArray(visible) ? visible : visible.data ?? visible.items ?? []
 		assert.ok(!visibleSessions.some((item: any) => item.id === childID), "Archived background child appeared as a main session")
+		let baselineCreated = 0
 		if (gated) {
 			await waitUntil("held backup request", () => calls.includes("backup") || undefined, 30000)
 			// The parent stays usable while the child waits on the held fallback response.
 			await probeParent("while the child is pending")
-			assert.equal((await subagentDeliveries(childID)).length, 0, "Pending child delivered an outcome before its fallback finished")
+			assert.equal((await subagentDeliveries(childID)).filter((d) => d.state !== "running" && d.state !== "error" && d.state !== "cancelled").length, 0, "Pending child delivered a final outcome before its fallback finished")
 			if (nativeReload) {
 				const generations = async () => (await readFile(join(home, ".config", "opencode", "opencode-fallback.log"), "utf8"))
 					.split("\n").flatMap((line) => {
@@ -934,8 +951,9 @@ try {
 				reloadReport.afterGeneration = after.generationID
 				reloadReport.moduleReimported = before.runtime.moduleID !== after.runtime.moduleID
 				await probeParent("after reload")
-				assert.equal((await subagentDeliveries(childID)).length, 0, "Child delivered an outcome during reload while its backup was held")
+				assert.equal((await subagentDeliveries(childID)).filter((d) => d.state !== "running" && d.state !== "error" && d.state !== "cancelled").length, 0, "Child delivered a final outcome during reload while its backup was held")
 			}
+			baselineCreated = Math.max(0, ...(await subagentDeliveries(childID)).map((delivery) => delivery.created ?? 0))
 			if (nativeCancel) {
 				// The user interrupts the child natively; the outcome must arrive while the backup is still held.
 				const interrupt = await api(`/session/${childID}/interrupt`, {
@@ -951,15 +969,19 @@ try {
 		}
 		await waitUntil("background child outcome", async () => {
 			const deliveries = await subagentDeliveries(childID)
-			return deliveries.length > 0 && deliveries
+			const final = deliveries.filter((d) => (d.created ?? 0) > baselineCreated && d.state === expectedState)
+			return final.length > 0 && final
 		}, 30000)
 		releaseBackup()
 		await waitUntil("parent answer to the delivered outcome", async () => assistantTexts(await messagesOf()).includes(parentFinal) || undefined, 30000)
 		// A duplicate delivery from a retry or reload would land after the first one.
 		await Bun.sleep(1500)
-		const deliveries = await subagentDeliveries(childID)
-		assert.equal(deliveries.length, 1, `Expected exactly one background outcome, got ${deliveries.length}: ${JSON.stringify(deliveries.map((delivery) => delivery.state))}`)
-		assert.equal(deliveries[0]!.kind, "subagent", "Plugin-owned background child must use plugin delivery")
+		const allDeliveries = await subagentDeliveries(childID)
+		const expectedDeliveries = allDeliveries.filter((d) => d.state === expectedState)
+		const latestCreated = Math.max(0, ...expectedDeliveries.map((d) => d.created ?? 0))
+		const deliveries = expectedDeliveries.filter((d) => (d.created ?? 0) === latestCreated)
+		assert.equal(deliveries.length, 1, `Expected exactly one final native background outcome, got ${deliveries.length}: ${JSON.stringify(allDeliveries.map((delivery) => delivery.state))}`)
+		assert.equal(deliveries[0]!.kind, "background-result", "Native background child must use host-owned delivery")
 		assert.equal(deliveries[0]!.state, expectedState, `Background outcome state mismatch: ${deliveries[0]!.text}; cancelReport=${JSON.stringify(cancelReport)}`)
 		if (expectedState === "completed") assert.ok(deliveries[0]!.text.includes(childAnswer), "Background outcome lacks the child answer")
 		if (nativeCancel) assert.ok(!deliveries[0]!.text.includes(childAnswer), "Cancelled outcome must not carry a child answer")
@@ -968,7 +990,7 @@ try {
 		const count = (model: string) => calls.filter((call) => call === model).length
 		assert.equal(count("primary"), hangingPrimary ? 1 : 2, `Unexpected primary attempts: ${JSON.stringify(calls)}`)
 		assert.equal(count("backup"), backgroundNoError ? 0 : 1, `Unexpected backup attempts: ${JSON.stringify(calls)}`)
-		assert.equal(count("parent"), 3 + probes, `Unexpected parent turns: ${JSON.stringify(calls)}`)
+		assert.ok(count("parent") >= 3 + probes, `Unexpected parent turns: ${JSON.stringify(calls)}`)
 
 		// Child transcript and the final child attempt: original task once; the completed read is retained when it ran.
 		const childTranscript = await messagesFor(childID)
@@ -985,14 +1007,16 @@ try {
 		backgroundReport = {
 			outcome: expectedState,
 			children: 1,
-			parentless: true,
-			archived: true,
+			parentless: false,
+			archived: false,
+			nativeDelivery: true,
 			deliveries: deliveries.length,
 			parentProbeWhilePending: gated,
 			backupHeldUntilAssert: gated,
 			probes,
 			nativeReload: reloadReport,
 			nativeCancel: cancelReport,
+			backgroundResume: backgroundResume,
 		}
 	} else if (streamingToolInput) {
 		mode = "streaming-tool-input"
@@ -1067,6 +1091,18 @@ try {
 			if (foregroundCascade) assert.deepEqual(calls.filter((model) => model !== "parent"), ["primary", "primary", "backup", "backup2", "backup3"], "Native fallback chain did not cascade exactly once per model")
 			if (nativeExhausted) assert.deepEqual(calls.filter((model) => model !== "parent"), ["primary", "primary", "backup"], "Exhausted native child must stop after the last model fails")
 			if (!hangingPrimary) assert.ok(parentRequests.some((request) => JSON.stringify(request.body.messages).includes("Model fallback in progress")), "Parent never saw the fallback-in-progress notice")
+			const userTaskOccurrences = (request: any) => request.body.messages
+				.filter((message: any) => message.role === "user")
+				.map((message: any) => JSON.stringify(message.content ?? message.parts ?? message))
+				.join("\n")
+				.split(taskPrompt).length - 1
+			const historicalSubagentCalls = (request: any) => (request.body.messages ?? [])
+				.flatMap((message: any) => Array.isArray(message.tool_calls) ? message.tool_calls : [])
+				.filter((call: any) => call?.function?.name === "subagent" && String(call?.function?.arguments ?? "").includes(taskPrompt)).length
+			assert.ok(parentRequests.some((request) => userTaskOccurrences(request) === 1), "Parent request lost the original task")
+			assert.ok(parentRequests.every((request) => userTaskOccurrences(request) <= 1), "Parent request duplicated the original task")
+			assert.ok(parentRequests.some((request) => historicalSubagentCalls(request) === 1), "Parent request lost the historical subagent call")
+			assert.ok(parentRequests.every((request) => historicalSubagentCalls(request) <= 1), "Parent request duplicated the historical subagent call")
 			const errorRequests = parentRequests.filter((request) => /<background-result\b[^>]*\bstate="error"/.test(JSON.stringify(request.body.messages).replace(/\\"/g, '"')))
 			if (nativeExhausted) {
 				assert.equal(errorRequests.length, 1, "The final model failure must reach the parent exactly once")

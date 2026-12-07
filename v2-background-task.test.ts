@@ -850,42 +850,35 @@ describe("v2 background subagent fallback delivery", () => {
 		expect(fresh.interrupts).toEqual([])
 	})
 
-	test("a stale failed outcome is not terminal while a continuation advances the session", async () => {
-		const childFailed = deferred<void>()
-		const gone = deferred<string | undefined>()
-		const old = harness({
+	test("native parented child delivers no synthetic notification", async () => {
+		const childDone = deferred<unknown>()
+		const h = harness({
 			async run(_input, context) {
 				await context.progress({ sessionID: "child" })
-				await childFailed.promise
-				throw new Error("Rate limited (sessionID: child)")
+				return childDone.promise
 			},
-			owned: () => true,
-			waitForFallback: () => gone.promise,
+			info: () => ({ parentID: "parent", outcome: undefined, time: { created: 0, updated: 0 } }),
 		})
-		const { registration, result } = await old.run(backgroundInput())
-		await result
-		childFailed.resolve()
+		await (await h.run(backgroundInput())).result
+		childDone.resolve(completedNative("native answer"))
 		await flush()
-		await registration.dispose()
-		gone.resolve(undefined)
+		await flush()
+		expect(h.synthetic).toEqual([])
+	})
 
-		const steps = [
-			{ outcome: "failed", time: { created: 0, updated: 1, idle: 1 } },
-			// The continuation was admitted and started running.
-			{ outcome: undefined, time: { created: 0, updated: 2 } },
-			{ outcome: undefined, time: { created: 0, updated: 3 } },
-			{ outcome: "succeeded", time: { created: 0, updated: 4, idle: 4 } },
-		]
-		let step = 0
-		const fresh = harness({
-			directory: old.directory,
-			owned: () => false,
-			info: () => steps[Math.min(step++, steps.length - 1)],
-			messages: [{ type: "assistant", error: undefined, content: [{ type: "text", text: "continued and finished" }] }],
+	test("session.get failure during handoff delivers no synthetic notification", async () => {
+		const childDone = deferred<unknown>()
+		const h = harness({
+			async run(_input, context) {
+				await context.progress({ sessionID: "child" })
+				return childDone.promise
+			},
+			info: () => { throw new Error("session.get unavailable") },
 		})
-		await fresh.install
-		await until(() => fresh.synthetic.length === 1, "continued completion", 3000)
-		expect(fresh.synthetic[0].metadata.state).toBe("completed")
-		expect(fresh.synthetic[0].text).toContain("continued and finished")
+		await (await h.run(backgroundInput())).result
+		childDone.resolve(completedNative("native answer"))
+		await flush()
+		await flush()
+		expect(h.synthetic).toEqual([])
 	})
 })

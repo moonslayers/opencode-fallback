@@ -91,8 +91,8 @@ export function resolveAgentForSession(
 
 /**
  * Resolve OpenCode's experimental.subagent_depth using the same root-to-project
- * config order as the host. The plugin needs it because its parentless child
- * sessions cannot use the host's native parentID depth walk.
+ * config order as the host. Used for native child sessions that retain
+ * parentID and rely on the host's depth walk.
  */
 export function readSubagentDepth(directory: string): number {
 	const home = process.env.HOME || ""

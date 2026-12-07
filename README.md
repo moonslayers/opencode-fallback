@@ -116,12 +116,12 @@ also loses this plugin's in-memory background delivery jobs; restart when idle.
   remains, the real error passes through unchanged.
 - Explicit background calls (`background: true`) return a native-shaped running
   result immediately, so the parent turn finishes and accepts new prompts while
-  the child is pending. New plugin-owned children are parentless and archived out
-  of the main history, and the final outcome is delivered once as a `<subagent>`
-  notification with a per-call `msg_` id after fallback settles. Resuming a native
-  child with `sessionID` keeps OpenCode's native delivery ownership, so the host
-  sends the single `<background-result>` and the plugin does not add a duplicate.
-  Hosts without archived-session support retain native background behavior. When
+  the child is pending. All subagents retain `parentID` and use native execution;
+  no parentless children are created and none are archived. The host emits a
+  single final native `<background-result>` delivery. While fallback is active,
+  intermediate host error/cancelled reports are rewritten in the model context.
+  There is no synthetic delivery for native children. If reading `parentID` fails
+  or is ambiguous, the child is treated as native to avoid duplicates. When
   the chain is exhausted, the child delivers one error outcome
   (`--background-exhausted`). A user interruption delivers one cancelled outcome
   (`--native-cancel`). Pending delivery can rebind across an in-process reload; it
