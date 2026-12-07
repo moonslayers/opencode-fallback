@@ -51,9 +51,24 @@ describe("fallback RPC definition", () => {
 	test("declares a notification event on the opencode-fallback RPC", () => {
 		expect(fallbackRpc.id).toBe("opencode-fallback")
 		expect(Object.keys(fallbackRpc.events)).toEqual(["notification"])
-		expect(fallbackRpc.events.notification.schema).toMatchObject({
-			type: "object",
-			required: expect.arrayContaining(["id", "directory", "sessionID", "from", "to", "kind"]),
+		expect(fallbackRpc.events.notification.schema).toMatchObject({ type: "object" })
+		// toEqual, not toMatchObject: Bun's toMatchObject replaces the actual
+		// nested array with the asymmetric matcher, corrupting the shared schema.
+		expect(fallbackRpc.events.notification.schema.required).toEqual(
+			expect.arrayContaining(["id", "directory", "sessionID", "from", "to", "kind"]),
+		)
+	})
+
+	test("declares optional cooldown fields without requiring them", () => {
+		const schema = fallbackRpc.events.notification.schema
+		const required: readonly string[] = schema.required
+		expect(required).not.toContain("nextAvailableAt")
+		expect(required).not.toContain("nextAvailableModel")
+		expect(required).not.toContain("blockedModels")
+		expect(schema.properties).toMatchObject({
+			nextAvailableAt: { type: "number" },
+			nextAvailableModel: { type: "string" },
+			blockedModels: { type: "array", items: { type: "string" } },
 		})
 	})
 })
@@ -81,6 +96,37 @@ describe("registerFallbackNotifications", () => {
 			to: "openai/b",
 			kind: "primary",
 		}]])
+	})
+
+	test("forwards cooldown details so the TUI can render the wait", async () => {
+		const f = fixture()
+		const notifications = await registerFallbackNotifications(f.ctx, { notify_on_fallback: true })
+		const blockedModels = ["openai/b", "google/c"]
+		await notifications.notify({
+			...primary,
+			nextAvailableAt: 1_700_000_000_000,
+			nextAvailableModel: "openai/b",
+			blockedModels,
+		})
+
+		expect(f.emitted[0][1]).toMatchObject({
+			nextAvailableAt: 1_700_000_000_000,
+			nextAvailableModel: "openai/b",
+			blockedModels,
+		})
+		// The caller's array must not be shared with the emitted payload.
+		expect(f.emitted[0][1].blockedModels).not.toBe(blockedModels)
+	})
+
+	test("omits absent cooldown fields from the payload", async () => {
+		const f = fixture()
+		const notifications = await registerFallbackNotifications(f.ctx, { notify_on_fallback: true })
+		await notifications.notify(primary)
+
+		const data = f.emitted[0][1]
+		expect("nextAvailableAt" in data).toBe(false)
+		expect("nextAvailableModel" in data).toBe(false)
+		expect("blockedModels" in data).toBe(false)
 	})
 
 	test("emits compaction fallbacks with their kind", async () => {

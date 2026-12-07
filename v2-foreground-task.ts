@@ -48,6 +48,8 @@ export interface V2ForegroundTaskFallback {
 	cancelFallback(sessionID: string): void
 	/** Resolves after the child reaches its final outcome; returns recovered text when available. */
 	waitForFallback(sessionID: string, signal: AbortSignal, notBeforeMs?: number): Promise<string | undefined>
+	/** Terminal cooldown-exhaustion message when no fallback could be dispatched. */
+	cooldownFailure?(sessionID: string): string | undefined
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -147,7 +149,12 @@ async function runNativeForegroundSubagent(
 		} finally {
 			context.signal.removeEventListener("abort", cancelChild)
 		}
-		if (context.signal.aborted || !output?.trim()) throw error
+		if (context.signal.aborted) throw error
+		if (!output?.trim()) {
+			const cooldown = coordination.cooldownFailure?.(child)
+			if (cooldown) throw new Error(cooldown)
+			throw error
+		}
 		return completedResult(child, output)
 	}
 }

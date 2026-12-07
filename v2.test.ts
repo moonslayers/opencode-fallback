@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { Plugin } from "@opencode/plugin"
@@ -7,6 +7,8 @@ import type { OpenCodeEvent } from "@opencode/client"
 import type { SessionHooks } from "@opencode/plugin/promise/session"
 import type { AgentEditor } from "@opencode/plugin/promise/agent"
 import plugin, { parseModelRef, setupV2 } from "./v2"
+import { clearCooldowns, readCooldownSnapshot, recordCooldown } from "./cooldown-store"
+import { RATE_LIMIT_COOLDOWN_MS } from "./constants"
 
 type ModelRef = { providerID: string; id: string; variant?: string }
 type PromptArgs = { sessionID: string; text: string; resume: boolean; metadata?: Record<string, unknown> }
@@ -71,6 +73,7 @@ function gate() {
 
 const files: string[] = []
 const fixtures: Fixture[] = []
+const originalHome = process.env.HOME
 
 afterEach(async () => {
 	for (const fixture of fixtures.splice(0)) await fixture.dispose()
@@ -123,9 +126,14 @@ async function fixture(
 	options: Record<string, unknown> = {},
 	agents: ReturnType<AgentEditor["list"]> = [],
 	modelList: () => unknown = () => ({ data: KNOWN_MODELS.map((ref) => modelInfo(ref)) }),
+	cooldownHome?: string,
 ): Promise<Fixture> {
 	const directory = await mkdtemp(join(tmpdir(), "opencode-v2-test-"))
 	files.push(directory)
+	// The global cooldown store resolves HOME at call time. Isolate it per
+	// fixture so quota failures from one test cannot steer another test's chain.
+	const home = cooldownHome ?? directory
+	process.env.HOME = home
 	const callbacks = new Map<string, (input: any) => unknown>()
 	const registered: string[] = []
 	const disposedHooks: string[] = []
@@ -272,6 +280,10 @@ async function fixture(
 			if (isDisposed) return
 			isDisposed = true
 			await setupCleanup?.()
+			if (process.env.HOME === home) {
+				if (originalHome === undefined) delete process.env.HOME
+				else process.env.HOME = originalHome
+			}
 		},
 	}
 	fixtures.push(value)
@@ -335,6 +347,26 @@ async function until(predicate: () => boolean, description: string, timeout = 12
 	}
 }
 
+/** Freeze Date.now at a controllable instant for TTL-boundary tests. */
+function controlledClock() {
+	let now = Date.now()
+	const clock = spyOn(Date, "now").mockImplementation(() => now)
+	return {
+		now: () => now,
+		advance(ms: number) { now += ms },
+		restore() { clock.mockRestore() },
+	}
+}
+
+/** Bounded real-time poll for tests that freeze Date.now (`until` cannot). */
+async function pollUntil(predicate: () => boolean, description: string, attempts = 200) {
+	for (let attempt = 0; attempt < attempts; attempt++) {
+		if (predicate()) return
+		await Bun.sleep(5)
+	}
+	throw new Error(`Timed out waiting for ${description}`)
+}
+
 function retryEvent(agent = "build", model = original, id = sessionID) {
 	return {
 		sessionID: id,
@@ -344,6 +376,58 @@ function retryEvent(agent = "build", model = original, id = sessionID) {
 		attempt: 1,
 		decision: { retry: true as const, delay: 25 },
 	} as SessionHooks["retry"]
+}
+
+const cooldownFile = (home: string) => join(home, ".config", "opencode", "opencode-fallback-cooldowns.json")
+
+async function sharedHome() {
+	const home = await mkdtemp(join(tmpdir(), "opencode-v2-cooldowns-"))
+	files.push(home)
+	return home
+}
+
+async function seedCooldown(home: string, model: string, ttlMs: number, reason = "seeded quota") {
+	await seedCooldownUntil(home, model, Date.now() + ttlMs, reason)
+}
+
+async function seedCooldownUntil(home: string, model: string, expiresAt: number, reason = "seeded quota") {
+	await mkdir(join(home, ".config", "opencode"), { recursive: true })
+	recordCooldown(model, { expiresAt, reason }, { filePath: cooldownFile(home) })
+}
+
+function readCooldowns(home: string) {
+	return readCooldownSnapshot({ filePath: cooldownFile(home) }).entries
+}
+
+/** Emit an http.response hook event while detecting any attempt to read its body. */
+function httpResponse(f: Fixture, options: {
+	kind?: string
+	sessionID?: string
+	model?: ModelRef
+	headers?: Record<string, string>
+	status?: number
+} = {}) {
+	const {
+		kind = "primary",
+		sessionID: id = sessionID,
+		model = original,
+		headers = {},
+		status = 429,
+	} = options
+	let bodyRead = false
+	const response = new Response("provider body", { status, headers }) as any
+	Object.defineProperty(response, "body", {
+		configurable: true,
+		get() { bodyRead = true; throw new Error("response.body must not be read") },
+	})
+	for (const method of ["text", "json", "arrayBuffer", "blob", "formData"]) {
+		response[method] = () => { bodyRead = true; throw new Error(`response.${method} must not be called`) }
+	}
+	f.callbacks.get("http.response")!({
+		sessionID: id, agent: "build", model, kind,
+		request: new Request("https://provider.test/v1/messages"), response,
+	})
+	return () => bodyRead
 }
 
 describe("setupV2", () => {
@@ -580,7 +664,7 @@ describe("setupV2", () => {
 		await invokeContext(f)
 		await f.dispose()
 		expect(f.signal.aborted).toBe(true)
-		expect(f.disposedHooks.sort()).toEqual(["context", "model.request", "prompt", "retry"])
+		expect(f.disposedHooks.sort()).toEqual(["context", "http.response", "model.request", "prompt", "retry"])
 		await settle(100)
 		expect(f.interrupts).toEqual([])
 		expect(f.switches).toEqual([])
@@ -616,7 +700,9 @@ describe("setupV2", () => {
 		await invokeContext(f)
 		stepStarted(f)
 		await settle(5)
-		failure(f)
+		// A non-quota failure keeps this test about the session-local cooldown;
+		// quota failures now also persist a global cooldown for the original.
+		failure(f, sessionID, "assistant-1", serverError)
 		await until(() => f.prompts.length === 1, "initial fallback")
 		const onPrompt = f.callbacks.get("prompt")!
 		await onPrompt(userPrompt())
@@ -878,11 +964,13 @@ describe("setupV2 native subagent fallback notices", () => {
 		const exhaust = async (expectedPrompts: number) => {
 			await f.callbacks.get("prompt")!(userPrompt("child"))
 			await invokeContext(f, "child", "build", original)
-			failure(f, "child")
+			// Server errors keep this test about notice deduplication rather than
+			// the global cooldown a quota failure would record.
+			failure(f, "child", "assistant-1", serverError)
 			await until(() => f.prompts.length === expectedPrompts, `fallback admission ${expectedPrompts}`)
 			await settle(20)
 			await invokeContext(f, "child", "build", backupB)
-			failure(f, "child", "backup-message")
+			failure(f, "child", "backup-message", serverError)
 			await settle(20)
 		}
 		await exhaust(1)
@@ -1449,7 +1537,7 @@ describe("setupV2 prompt hook failures", () => {
 		await invokeContext(f)
 		stepStarted(f)
 		await settle(5)
-		failure(f)
+		failure(f, sessionID, "assistant-1", serverError)
 		await until(() => f.prompts.length === 1, "fallback to B before recovery")
 		await settle(45)
 		f.override("switchModel", () => { throw new Error("switch unavailable") })
@@ -1571,5 +1659,396 @@ describe("setupV2 model inventory validation", () => {
 		failure(f)
 		await until(() => f.prompts.length === 1, "fallback past disabled model")
 		expect(f.switches.map((value) => value.model.id)).toEqual(["c"])
+	})
+})
+
+describe("setupV2 global cooldown integration", () => {
+	test("a quota failure persists the canonical model cooldown", async () => {
+		const home = await sharedHome()
+		const f = await fixture({ fallback_models: ["backup/b"], timeout_seconds: 0 }, [], undefined, home)
+		await invokeContext(f, sessionID, "build", { providerID: "provider", id: "primary", variant: "high" })
+		failure(f)
+		await until(() => f.prompts.length === 1, "fallback admission")
+		const entries = readCooldowns(home)
+		expect(entries["provider/primary"]).toBeDefined()
+		expect(entries["provider/primary"].expiresAt).toBeGreaterThan(Date.now())
+		expect(entries["provider/primary"].reason).toContain("429")
+	})
+
+	test("a fresh session skips a globally cooled model with an empty fallback state", async () => {
+		const home = await sharedHome()
+		await seedCooldown(home, "backup/b#fast", 10 * 60_000)
+		const f = await fixture({ fallback_models: ["backup/b", "backup/c"], timeout_seconds: 0 }, [], undefined, home)
+		await invokeContext(f, "brand-new-session", "build", original)
+		failure(f, "brand-new-session", "assistant-new")
+		await until(() => f.prompts.length === 1, "fallback past the cooled model")
+		expect(f.switches.map((value) => value.model.id)).toEqual(["c"])
+	})
+
+	test("a second plugin instance observes a cooldown recorded by the first", async () => {
+		const home = await sharedHome()
+		const first = await fixture({ fallback_models: ["backup/c"], timeout_seconds: 0 }, [], undefined, home)
+		await invokeContext(first, "first-session", "build", backupB)
+		failure(first, "first-session", "assistant-first")
+		await until(() => first.prompts.length === 1, "first instance fallback")
+		expect(readCooldowns(home)["backup/b"]).toBeDefined()
+
+		const second = await fixture({ fallback_models: ["backup/b", "backup/c"], timeout_seconds: 0 }, [], undefined, home)
+		await invokeContext(second, "second-session", "build", original)
+		failure(second, "second-session", "assistant-second")
+		await until(() => second.prompts.length === 1, "second instance fallback")
+		expect(second.switches.map((value) => value.model.id)).toEqual(["c"])
+	})
+
+	test("Retry-After from a primary response sets the cooldown without reading the body", async () => {
+		const home = await sharedHome()
+		const f = await fixture({ fallback_models: ["backup/b"], timeout_seconds: 0 }, [], undefined, home)
+		await invokeContext(f)
+		const bodyRead = httpResponse(f, { headers: { "Retry-After": "120" } })
+		failure(f)
+		await until(() => f.prompts.length === 1, "fallback admission")
+		expect(bodyRead()).toBe(false)
+		const entry = readCooldowns(home)["provider/primary"]
+		expect(entry).toBeDefined()
+		expect(entry.expiresAt).toBeGreaterThan(Date.now() + 119_000)
+		expect(entry.expiresAt).toBeLessThan(Date.now() + 121_000)
+	})
+
+	test("a quota signal delayed within the correlation window still sets the cooldown", async () => {
+		const home = await sharedHome()
+		const f = await fixture({ fallback_models: ["backup/b"], timeout_seconds: 0 }, [], undefined, home)
+		await invokeContext(f)
+		const clock = controlledClock()
+		try {
+			httpResponse(f, { headers: { "Retry-After": "120" } })
+			clock.advance(5_000)
+			failure(f)
+			await pollUntil(() => f.prompts.length === 1, "fallback admission")
+			const entry = readCooldowns(home)["provider/primary"]
+			expect(entry).toBeDefined()
+			expect(entry.expiresAt).toBeGreaterThan(clock.now() + 119_000)
+			expect(entry.expiresAt).toBeLessThan(clock.now() + 121_000)
+		} finally {
+			clock.restore()
+		}
+	})
+
+	test("an expired quota signal is not applied to a later request of the same session and model", async () => {
+		const home = await sharedHome()
+		const f = await fixture({ fallback_models: ["backup/b"], timeout_seconds: 0 }, [], undefined, home)
+		await invokeContext(f)
+		const clock = controlledClock()
+		try {
+			httpResponse(f, { headers: { "Retry-After": "120" } })
+			// A new request starts for the same session/model before the old
+			// signal is consumed: only the TTL separates them.
+			await invokeContext(f)
+			clock.advance(10_001)
+			failure(f)
+			await pollUntil(() => f.prompts.length === 1, "fallback admission")
+			const entry = readCooldowns(home)["provider/primary"]
+			expect(entry).toBeDefined()
+			expect(entry.expiresAt).toBeGreaterThan(clock.now() + RATE_LIMIT_COOLDOWN_MS - 2_000)
+			expect(entry.expiresAt).toBeLessThan(clock.now() + RATE_LIMIT_COOLDOWN_MS + 2_000)
+		} finally {
+			clock.restore()
+		}
+	})
+
+	test("reset headers are keyed by session, kind and model", async () => {
+		const home = await sharedHome()
+		const f = await fixture({ fallback_models: ["backup/b"], timeout_seconds: 0 }, [], undefined, home)
+		await invokeContext(f)
+		const titleBody = httpResponse(f, { kind: "title", headers: { "Retry-After": "1" } })
+		const generateBody = httpResponse(f, { kind: "generate", headers: { "Retry-After": "2" } })
+		const otherSessionBody = httpResponse(f, { sessionID: "other-session", headers: { "Retry-After": "3" } })
+		const otherModelBody = httpResponse(f, { model: backupB, headers: { "Retry-After": "4" } })
+		failure(f)
+		await until(() => f.prompts.length === 1, "fallback admission")
+		expect([titleBody(), generateBody(), otherSessionBody(), otherModelBody()]).toEqual([false, false, false, false])
+		const entry = readCooldowns(home)["provider/primary"]
+		expect(entry.expiresAt).toBeGreaterThan(Date.now() + RATE_LIMIT_COOLDOWN_MS - 2_000)
+		expect(entry.expiresAt).toBeLessThan(Date.now() + RATE_LIMIT_COOLDOWN_MS + 2_000)
+	})
+
+	test("later prompts consult the global snapshot before recovering the original", async () => {
+		const home = await sharedHome()
+		const f = await fixture({ fallback_models: ["backup/b"], cooldown_seconds: 0.01, timeout_seconds: 0 }, [], undefined, home)
+		await invokeContext(f)
+		stepStarted(f)
+		await settle(5)
+		// A server error keeps this about prompt recovery, not the quota cooldown
+		// that the failing original model would otherwise acquire.
+		failure(f, sessionID, "assistant-1", serverError)
+		await until(() => f.prompts.length === 1, "fallback to backup")
+		await seedCooldown(home, original.providerID + "/" + original.id, 10 * 60_000)
+		await settle(20)
+		await f.callbacks.get("prompt")!(userPrompt())
+		expect(f.switches.map((value) => value.model.id)).toEqual(["b"])
+
+		clearCooldowns("provider/primary", { filePath: cooldownFile(home) })
+		await f.callbacks.get("prompt")!(userPrompt())
+		expect(f.switches.at(-1)).toEqual({ sessionID, model: original })
+	})
+
+	test("unverified candidates keep native retry even when globally cooled", async () => {
+		const home = await sharedHome()
+		await seedCooldown(home, "backup/gone", 10 * 60_000)
+		const f = await fixture({ fallback_models: ["backup/gone"], timeout_seconds: 0 }, [], undefined, home)
+		await invokeContext(f)
+		const retry = retryEvent()
+		const decision = retry.decision
+		f.callbacks.get("retry")!(retry)
+		expect(retry.decision).toBe(decision)
+		failure(f)
+		await settle(40)
+		expect(f.switches).toEqual([])
+		expect(f.prompts).toEqual([])
+		// Untrusted inventory: no cooldown notice either.
+		expect(f.emittedNotifications).toEqual([])
+	})
+
+	test("verified candidates all cooling down end with one error naming the next availability", async () => {
+		const home = await sharedHome()
+		const availableAt = Date.now() + 10 * 60_000
+		await seedCooldownUntil(home, "backup/b", availableAt)
+		const f = await fixture({ fallback_models: ["backup/b"], timeout_seconds: 0 }, [], undefined, home)
+		await invokeContext(f)
+		const retry = retryEvent()
+		f.callbacks.get("retry")!(retry)
+		expect(retry.decision).toEqual({ retry: false })
+		failure(f)
+		await settle()
+		expect(f.switches).toEqual([])
+		expect(f.prompts).toEqual([])
+
+		// plan (retry), plan (step.failed) and plan (execution.failed) all observe
+		// the same exhaustion, but the RPC notice is emitted once per request.
+		expect(f.emittedNotifications).toHaveLength(1)
+		expect(f.emittedNotifications[0]).toMatchObject({
+			name: "notification",
+			data: {
+				kind: "primary",
+				from: "provider/primary",
+				nextAvailableAt: availableAt,
+				nextAvailableModel: "backup/b",
+				blockedModels: ["backup/b"],
+			},
+		})
+
+		const notice = `<background-result kind="subagent" sessionID="${sessionID}" state="error">\noriginal failure\n</background-result>`
+		const messages = [{ role: "user", id: "terminal-msg", content: `before\n${notice}\nafter` }]
+		await f.callbacks.get("context")!(contextWithMessages("parent-session", messages))
+		const text = messages[0]!.content as string
+		expect(text.match(/\[Model cooldown active\]/g)).toHaveLength(1)
+		expect(text).toContain(new Date(availableAt).toISOString())
+		expect(text).toContain("backup/b")
+	})
+
+	test("notify_on_fallback false suppresses the cooldown notice", async () => {
+		const home = await sharedHome()
+		await seedCooldown(home, "backup/b", 10 * 60_000)
+		const f = await fixture({ fallback_models: ["backup/b"], timeout_seconds: 0, notify_on_fallback: false }, [], undefined, home)
+		await invokeContext(f)
+		const retry = retryEvent()
+		f.callbacks.get("retry")!(retry)
+		expect(retry.decision).toEqual({ retry: false })
+		failure(f)
+		await settle()
+		expect(f.emittedNotifications).toEqual([])
+	})
+
+	test("a non-cooldown failure emits no cooldown notice", async () => {
+		const f = await fixture({ fallback_models: ["backup/b"], timeout_seconds: 0 })
+		await invokeContext(f)
+		const retry = retryEvent()
+		f.callbacks.get("retry")!(retry)
+		expect(retry.decision).toEqual({ retry: false })
+		failure(f)
+		await until(() => f.prompts.length === 1, "ordinary fallback continuation")
+		expect(f.emittedNotifications).toHaveLength(1)
+		expect(f.emittedNotifications[0].data.nextAvailableAt).toBeUndefined()
+	})
+})
+
+describe("setupV2 pre-dispatch cooldown guard", () => {
+	/** Model the host reports for a brand-new session; switches update it. */
+	function startSession(f: Fixture, id = sessionID, model = original, agent = "build") {
+		f.activeModels.set(id, model)
+		f.override("get", ({ sessionID: requested }: { sessionID: string }) => ({
+			model: f.activeModels.get(requested),
+			agent,
+		}))
+	}
+
+	test("a new session switches off a globally cooled initial model before dispatch", async () => {
+		const home = await sharedHome()
+		await seedCooldown(home, "provider/primary", 10 * 60_000)
+		const f = await fixture({ fallback_models: ["backup/b"], timeout_seconds: 0 }, [], undefined, home)
+		startSession(f)
+		await f.callbacks.get("prompt")!(userPrompt())
+
+		expect(f.switches).toEqual([{ sessionID, model: backupB }])
+		// The cooled model is never prompted, waited on or interrupted here.
+		expect(f.prompts).toEqual([])
+		expect(f.waits).toEqual([])
+		expect(f.interrupts).toEqual([])
+
+		// originalModel is the cooled model: once it clears, the next prompt recovers it.
+		clearCooldowns("provider/primary", { filePath: cooldownFile(home) })
+		await f.callbacks.get("prompt")!(userPrompt())
+		expect(f.switches.at(-1)).toEqual({ sessionID, model: original })
+	})
+
+	test("no switch happens when every verified candidate is cooling down", async () => {
+		const home = await sharedHome()
+		await seedCooldown(home, "provider/primary", 10 * 60_000)
+		await seedCooldown(home, "backup/b", 10 * 60_000)
+		const f = await fixture({ fallback_models: ["backup/b"], timeout_seconds: 0 }, [], undefined, home)
+		startSession(f)
+		await f.callbacks.get("prompt")!(userPrompt())
+
+		expect(f.switches).toEqual([])
+		expect(f.prompts).toEqual([])
+		// The preventive path never records a new quota failure.
+		expect(Object.keys(readCooldowns(home)).sort()).toEqual(["backup/b", "provider/primary"])
+	})
+
+	test("no switch happens without a trusted inventory", async () => {
+		const home = await sharedHome()
+		await seedCooldown(home, "provider/primary", 10 * 60_000)
+		const f = await fixture(
+			{ fallback_models: ["backup/b"], timeout_seconds: 0 },
+			[],
+			() => { throw new Error("inventory unavailable") },
+			home,
+		)
+		startSession(f)
+		await f.callbacks.get("prompt")!(userPrompt())
+
+		expect(f.switches).toEqual([])
+		expect(f.prompts).toEqual([])
+		expect(readCooldowns(home)["provider/primary"]).toBeDefined()
+	})
+
+	test("a prior manual selection that cleared the cooldown prevents the switch", async () => {
+		const home = await sharedHome()
+		await seedCooldown(home, "provider/primary", 10 * 60_000)
+		const f = await fixture({ fallback_models: ["backup/b"], timeout_seconds: 0 }, [], undefined, home)
+		startSession(f)
+		f.emit("session.model.selected", { sessionID, model: original })
+		await until(() => readCooldowns(home)["provider/primary"] === undefined, "manual selection clears the cooldown")
+
+		await f.callbacks.get("prompt")!(userPrompt())
+		expect(f.switches).toEqual([])
+	})
+})
+
+describe("setupV2 model selection cooldown clearing", () => {
+	const backupC: ModelRef = { providerID: "backup", id: "c" }
+
+	// Event delivery is asynchronous: a later manual selection acts as a FIFO
+	// barrier so assertions about an earlier internal event are deterministic.
+	async function drainSelections(f: Fixture, home: string) {
+		await seedCooldown(home, "backup/c", 10 * 60_000)
+		f.emit("session.model.selected", { sessionID, model: backupC })
+		await until(() => readCooldowns(home)["backup/c"] === undefined, "later manual selection processed")
+	}
+
+	test("a manual selection clears only that model's cooldown, variants included", async () => {
+		const home = await sharedHome()
+		const f = await fixture({ fallback_models: ["backup/b"], timeout_seconds: 0 }, [], undefined, home)
+		await seedCooldown(home, "backup/b#fast", 10 * 60_000)
+		await seedCooldown(home, "backup/c", 10 * 60_000)
+		f.emit("session.model.selected", { sessionID, model: { providerID: "backup", id: "b", variant: "balanced" } })
+		await until(() => readCooldowns(home)["backup/b"] === undefined, "manual selection clears the base cooldown")
+		expect(readCooldowns(home)["backup/c"]).toBeDefined()
+	})
+
+	test("an internal fallback switch consumes its selection event and keeps the cooldown", async () => {
+		const home = await sharedHome()
+		const f = await fixture({ fallback_models: ["backup/b"], timeout_seconds: 0 }, [], undefined, home)
+		await invokeContext(f)
+		failure(f)
+		await until(() => f.prompts.length === 1, "fallback admission")
+		await seedCooldown(home, "backup/b", 10 * 60_000)
+		f.emit("session.model.selected", { sessionID, model: backupB })
+		await drainSelections(f, home)
+		expect(readCooldowns(home)["backup/b"]).toBeDefined()
+	})
+
+	test("an internal marker within the window still consumes its selection event", async () => {
+		const home = await sharedHome()
+		const f = await fixture({ fallback_models: ["backup/b"], timeout_seconds: 0 }, [], undefined, home)
+		await invokeContext(f)
+		const clock = controlledClock()
+		try {
+			failure(f)
+			await pollUntil(() => f.prompts.length === 1, "fallback admission")
+			clock.advance(5_000)
+			await seedCooldown(home, "backup/b", 10 * 60_000)
+			f.emit("session.model.selected", { sessionID, model: backupB })
+			await seedCooldown(home, "backup/c", 10 * 60_000)
+			f.emit("session.model.selected", { sessionID, model: backupC })
+			await pollUntil(() => readCooldowns(home)["backup/c"] === undefined, "later manual selection processed")
+			expect(readCooldowns(home)["backup/b"]).toBeDefined()
+		} finally {
+			clock.restore()
+		}
+	})
+
+	test("a selection event received while switchModel is pending is consumed as internal", async () => {
+		const home = await sharedHome()
+		const f = await fixture({ fallback_models: ["backup/b"], timeout_seconds: 0 }, [], undefined, home)
+		let emittedDuringSwitch = false
+		f.override("switchModel", async (args) => {
+			await seedCooldown(home, "backup/b", 10 * 60_000)
+			f.emit("session.model.selected", { sessionID: args.sessionID, model: args.model })
+			emittedDuringSwitch = true
+			await settle(20)
+		})
+		await invokeContext(f)
+		failure(f)
+		await until(() => f.prompts.length === 1, "fallback admission")
+		expect(emittedDuringSwitch).toBe(true)
+		await drainSelections(f, home)
+		expect(readCooldowns(home)["backup/b"]).toBeDefined()
+	})
+
+	test("an internal recovery switch consumes its selection event and keeps the cooldown", async () => {
+		const home = await sharedHome()
+		const f = await fixture({ fallback_models: ["backup/b"], cooldown_seconds: 0.01, timeout_seconds: 0 }, [], undefined, home)
+		await invokeContext(f)
+		stepStarted(f)
+		await settle(5)
+		failure(f, sessionID, "assistant-1", serverError)
+		await until(() => f.prompts.length === 1, "fallback to backup")
+		await settle(20)
+		f.override("switchModel", async (args) => {
+			await seedCooldown(home, `${args.model.providerID}/${args.model.id}`, 10 * 60_000)
+			f.emit("session.model.selected", { sessionID: args.sessionID, model: args.model })
+		})
+		await f.callbacks.get("prompt")!(userPrompt())
+		expect(f.switches.at(-1)?.model).toEqual(original)
+		await drainSelections(f, home)
+		expect(readCooldowns(home)["provider/primary"]).toBeDefined()
+	})
+
+	test("an expired internal marker does not mask a later manual selection", async () => {
+		const home = await sharedHome()
+		const f = await fixture({ fallback_models: ["backup/b"], timeout_seconds: 0 }, [], undefined, home)
+		await invokeContext(f)
+		failure(f)
+		await until(() => f.prompts.length === 1, "fallback admission")
+		await seedCooldown(home, "backup/b", 10 * 60_000)
+		const now = Date.now()
+		// Just past the 10s correlation window: the marker is stale.
+		const clock = spyOn(Date, "now").mockReturnValue(now + 10_001)
+		try {
+			f.emit("session.model.selected", { sessionID, model: backupB })
+			await pollUntil(() => readCooldowns(home)["backup/b"] === undefined, "manual selection clears the expired marker")
+		} finally {
+			clock.mockRestore()
+		}
 	})
 })

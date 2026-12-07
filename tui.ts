@@ -108,7 +108,12 @@ const plugin: Plugin.Definition = {
 					if (draft.seen.length > SEEN_LIMIT) draft.seen.splice(0, draft.seen.length - SEEN_LIMIT)
 				})
 				present(context, options, data)
-				if (options.notify_toast && Number.isFinite(event.created)) {
+				// A cooldown notice reports the terminal failure itself. Keep it out
+				// of the restore queue: restoring it after session.execution.failed
+				// would duplicate the native error toast.
+				if (data.nextAvailableAt !== undefined) {
+					forget(data.sessionID)
+				} else if (options.notify_toast && Number.isFinite(event.created)) {
 					forget(data.sessionID)
 					const item = { data, created: event.created, expiry: setTimeout(() => forget(data.sessionID), 5000) }
 					recent.set(data.sessionID, item)

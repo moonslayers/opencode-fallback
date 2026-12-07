@@ -2,12 +2,20 @@ import type { Plugin } from "@opencode/plugin"
 import { setTimeout as sleep } from "node:timers/promises"
 import type { OpenCodeEvent } from "@opencode/client"
 import type { SessionHooks } from "@opencode/plugin/promise/session"
-import type { FallbackPlan, FallbackPluginConfig, FallbackState } from "./types"
+import type { FallbackCooldownInfo, FallbackPlan, FallbackPluginConfig, FallbackState, GlobalCooldownSnapshot } from "./types"
 import { DEFAULT_CONFIG, PLUGIN_NAME } from "./constants"
 import { loadPluginConfig } from "./plugin-config"
 import { mergeAgentConfigs, normalizeFallbackModelsField, readFallbackModels } from "./config-reader"
-import { createFallbackState, planFallback, commitFallback, isModelInCooldown } from "./fallback-state"
-import { isRetryableError, isProviderWideRateLimitError } from "./error-classifier"
+import { createFallbackState, planFallback, commitFallback, isModelInCooldown, selectFallbackCandidate } from "./fallback-state"
+import {
+	canonicalizeModelKey,
+	clearCooldowns,
+	readCooldownSnapshot,
+	recordCooldown,
+	type CooldownSnapshot,
+} from "./cooldown-store"
+import { resolveQuotaCooldownMs, type QuotaHeaderSource } from "./quota-policy"
+import { getErrorMessage, isRetryableError, isProviderWideRateLimitError } from "./error-classifier"
 import { FALLBACK_CONTINUATION_PROMPT } from "./continuation-prompt"
 import { logInfo, logError } from "./logger"
 import { installV2ForegroundTaskFallback, readV2ForegroundSubagentOutput } from "./v2-foreground-task"
@@ -49,6 +57,13 @@ type SessionState = {
 	ownedExecution?: boolean
 	terminalOutcome?: "succeeded" | "failed" | "interrupted"
 	requestKind?: SessionHooks["model.request"]["kind"]
+	/** Identifies the request whose quota failure was already persisted. */
+	cooldownRequestID?: symbol
+	cooldownRecordedToken?: symbol
+	/** Request whose cooldown exhaustion was already surfaced through RPC. */
+	cooldownNotifiedToken?: symbol
+	/** Set when verified candidates exist but every one is cooling down. */
+	cooldownExhausted?: CooldownFailure
 	lastAccess: number
 }
 
@@ -65,6 +80,59 @@ type SubagentNotice = {
 	status: "retrying" | "stale" | "final"
 	requestStartedAt?: number
 	createdAt?: number
+}
+
+/**
+ * Header reset signals are only useful for the request that produced them.
+ * The response headers are delivered before the failing response surfaces, so
+ * 10s already covers event-stream skew; a longer window would let a late
+ * signal from an earlier request steer a later one with the same key.
+ */
+const QUOTA_SIGNAL_TTL_MS = 10_000
+const COOLDOWN_NOTICE_MARKER = "[Model cooldown active]"
+/**
+ * How long an expected internal model switch stays correlated. 10s covers the
+ * host's selection-event backlog; extending it widens the window where a lost
+ * event could mask a later manual selection. The host emits
+ * `session.model.selected` without an origin, so an uncorrelated marker must
+ * expire instead of being treated as internal forever.
+ */
+const MODEL_SWITCH_MARKER_TTL_MS = 10_000
+
+type ModelSwitchMarker = { sessionID: string; model: string; at: number }
+
+type QuotaSignal = { headers: QuotaHeaderSource; at: number }
+type CooldownFailure = FallbackCooldownInfo & { message: string }
+
+function cooldownFailureMessage(info: FallbackCooldownInfo): string {
+	const when = Number.isFinite(info.nextAvailableAt) ? new Date(info.nextAvailableAt).toISOString() : "unknown"
+	const next = info.nextAvailableModel ? ` Next available model: ${info.nextAvailableModel}.` : ""
+	const blocked = info.blockedModels.length ? ` Blocked: ${info.blockedModels.join(", ")}.` : ""
+	return `No fallback model available: every verified candidate is cooling down until ${when}.${next}${blocked}`
+}
+
+function quotaSignalKey(sessionID: string, kind: string, model: string): string {
+	return `${sessionID}\u0000${kind}\u0000${model}`
+}
+
+function hasQuotaResetHeader(headers: unknown): boolean {
+	if (!headers) return false
+	if (typeof Headers !== "undefined" && headers instanceof Headers) {
+		return [...headers.keys()].some((name) => /retry[-_]?after|reset|quota/i.test(name))
+	}
+	if (headers instanceof Map) {
+		return [...headers.keys()].some((name) => /retry[-_]?after|reset|quota/i.test(String(name)))
+	}
+	if (typeof headers === "object" && Symbol.iterator in headers) {
+		for (const entry of headers as Iterable<readonly [string, unknown]>) {
+			if (/retry[-_]?after|reset|quota/i.test(String(entry[0]))) return true
+		}
+		return false
+	}
+	if (typeof headers === "object") {
+		return Object.keys(headers as Record<string, unknown>).some((name) => /retry[-_]?after|reset|quota/i.test(name))
+	}
+	return false
 }
 
 export function parseModelRef(value: string): ModelRef {
@@ -120,6 +188,85 @@ export async function setupV2(ctx: Plugin.Context) {
 	let inventory: Map<string, Set<string>> | undefined
 	let inventoryUpdatedAt = 0
 	let inventoryRequest: Promise<void> | undefined
+	// The cooldown file is global to all OpenCode instances and projects. Read it
+	// once at setup, then refresh before each decision so other instances' writes
+	// are observed immediately.
+	let cooldowns: CooldownSnapshot = readCooldownSnapshot()
+	const quotaSignals = new Map<string, QuotaSignal>()
+	const refreshCooldowns = (): GlobalCooldownSnapshot => {
+		cooldowns = readCooldownSnapshot()
+		return cooldowns
+	}
+	// Internal switches and manual selections share `switchModel`, and the host
+	// selection event carries no origin. Mark each expected transition first so
+	// its event is consumed instead of clearing a cooldown as a manual choice.
+	const expectedModelSwitches: ModelSwitchMarker[] = []
+	const pruneModelSwitchMarkers = (now = Date.now()) => {
+		for (let index = expectedModelSwitches.length - 1; index >= 0; index--) {
+			const marker = expectedModelSwitches[index]
+			const age = now - marker.at
+			if (age <= MODEL_SWITCH_MARKER_TTL_MS) continue
+			expectedModelSwitches.splice(index, 1)
+			// Pruning runs on every lookup, but each marker is appended once and
+			// removed here, so this diagnostic is emitted at most once per marker.
+			logInfo("V2 internal model switch marker expired", {
+				sessionID: marker.sessionID, model: marker.model, ageMs: age,
+			})
+		}
+	}
+	const findModelSwitchMarker = (sessionID: string, model: ModelRef) => {
+		pruneModelSwitchMarkers()
+		const key = canonicalizeModelKey(modelName(model))
+		return expectedModelSwitches.findIndex((marker) => marker.sessionID === sessionID && marker.model === key)
+	}
+	const consumeModelSwitchMarker = (sessionID: string, model: ModelRef) => {
+		const index = findModelSwitchMarker(sessionID, model)
+		if (index === -1) return false
+		expectedModelSwitches.splice(index, 1)
+		return true
+	}
+	const switchModelInternal = async (
+		sessionID: string,
+		model: ModelRef,
+		options?: Parameters<Plugin.Context["session"]["switchModel"]>[1]
+	) => {
+		pruneModelSwitchMarkers()
+		expectedModelSwitches.push({ sessionID, model: canonicalizeModelKey(modelName(model)), at: Date.now() })
+		try {
+			await ctx.session.switchModel({ sessionID, model }, options)
+		} catch (error) {
+			// No transition happened: never let its marker swallow a later manual selection.
+			const index = findModelSwitchMarker(sessionID, model)
+			if (index !== -1) expectedModelSwitches.splice(index, 1)
+			throw error
+		}
+	}
+	const takeQuotaSignal = (sessionID: string, kind: string, model: string): QuotaHeaderSource | undefined => {
+		const key = quotaSignalKey(sessionID, kind, model)
+		const signal = quotaSignals.get(key)
+		if (!signal) return undefined
+		quotaSignals.delete(key)
+		const age = Date.now() - signal.at
+		if (age <= QUOTA_SIGNAL_TTL_MS) return signal.headers
+		// Outside the window the signal belongs to an earlier request: never
+		// apply it to this one.
+		logInfo("V2 quota signal expired", { sessionID, kind, model, ageMs: age })
+		return undefined
+	}
+	const recordQuotaFailure = (sessionID: string, state: SessionState, error: unknown) => {
+		if (!state.cooldownRequestID || state.cooldownRecordedToken === state.cooldownRequestID) return
+		const model = state.fallback.currentModel
+		if (!canonicalizeModelKey(model)) return
+		const headers = takeQuotaSignal(sessionID, state.requestKind ?? "primary", model)
+		const ttlMs = resolveQuotaCooldownMs(error, { headers })
+		if (ttlMs === undefined) return
+		state.cooldownRecordedToken = state.cooldownRequestID
+		const reason = getErrorMessage(error).slice(0, 500) || "quota/rate-limit failure"
+		const entry = recordCooldown(model, { ttlMs, reason })
+		logInfo("V2 quota cooldown recorded", {
+			sessionID, model, expiresAt: entry?.expiresAt, reason,
+		})
+	}
 	const refreshInventory = async (force = false) => {
 		const ttl = inventory ? 30_000 : 5_000
 		if (!force && inventoryUpdatedAt > 0 && Date.now() - inventoryUpdatedAt < ttl) return
@@ -226,14 +373,110 @@ export async function setupV2(ctx: Plugin.Context) {
 		const lookupSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)])
 		return withSignal(ctx.session.get({ sessionID }), lookupSignal)
 	}
+	const preDispatchGuards = new Set<string>()
+	/**
+	 * Preventive pre-dispatch guard for brand-new sessions, native subagents
+	 * included: when the model the host is about to run is globally cooling
+	 * down, move to a verified inventory candidate before prompt admission.
+	 * This is not a failure, so it records no cooldown and consumes no
+	 * fallback attempt; originalModel stays the cooled model for later
+	 * recovery. No candidate or no trusted inventory keeps native behavior.
+	 */
+	const guardCooldownBeforeDispatch = async (sessionID: string) => {
+		if (!Object.keys(refreshCooldowns().entries).length) return
+		if (preDispatchGuards.has(sessionID)) return
+		preDispatchGuards.add(sessionID)
+		try {
+			let current: Awaited<ReturnType<Plugin.Context["session"]["get"]>>
+			try {
+				current = await readSessionInfo(sessionID)
+			} catch (error) {
+				logError("V2 pre-dispatch cooldown lookup failed", { sessionID, error: String(error) })
+				return
+			}
+			if (disposed || !current.model) return
+			const initialModel = modelName(current.model)
+			if (!cooldowns.entries[canonicalizeModelKey(initialModel)]) return
+			const agent = current.agent
+			if (!agent) return
+			await resolveAgentFallback(agent)
+			if (disposed || states.has(sessionID)) return
+			const candidates = chain(agent)
+			if (!candidates.length) return
+			// Inventory refresh can take long enough for the cooldown to expire
+			// or a manual selection to clear it: never switch on a stale read.
+			const snapshot = refreshCooldowns()
+			if (!snapshot.entries[canonicalizeModelKey(initialModel)]) return
+			const selection = selectFallbackCandidate(
+				createFallbackState(initialModel), candidates, config.cooldown_seconds, undefined, snapshot
+			)
+			if (!selection.model) return
+			try {
+				// The internal marker keeps the host's selection event from
+				// clearing the cooldown as if the user had chosen the model.
+				await switchModelInternal(sessionID, parseModelRef(selection.model), { signal: controller.signal })
+			} catch (error) {
+				logError("V2 pre-dispatch model switch failed", {
+					sessionID, from: initialModel, to: selection.model, error: String(error),
+				})
+				return
+			}
+			if (disposed || states.has(sessionID)) return
+			const fallback = createFallbackState(initialModel)
+			fallback.currentModel = selection.model
+			fallback.fallbackIndex = candidates.indexOf(selection.model)
+			states.set(sessionID, {
+				fallback, agent, cancelled: false, expectedInterrupts: 0,
+				active: false, awaitingExecution: false, lastAccess: Date.now(),
+			})
+			logInfo("V2 pre-dispatch model switch", { sessionID, from: initialModel, to: selection.model })
+		} finally {
+			preDispatchGuards.delete(sessionID)
+		}
+	}
+	/**
+	 * Surface a cooldown wait once per request. plan(), the dispatch refresh,
+	 * retry and execution.failed can all observe the same exhaustion, so the
+	 * request token is the dedupe key. Delivery is UI-only (RPC), never model
+	 * context. The registered notifier is a no-op when notify_on_fallback is off.
+	 */
+	const reportCooldownExhausted = (sessionID: string, state: SessionState, info: FallbackCooldownInfo) => {
+		state.cooldownExhausted = { ...info, message: cooldownFailureMessage(info) }
+		const token = state.cooldownRequestID ?? state.requestToken
+		if (!token || state.cooldownNotifiedToken === token) return
+		state.cooldownNotifiedToken = token
+		void notifications.notify({
+			sessionID,
+			from: state.fallback.currentModel,
+			to: info.nextAvailableModel ?? state.fallback.currentModel,
+			kind: "primary",
+			nextAvailableAt: info.nextAvailableAt,
+			...(info.nextAvailableModel ? { nextAvailableModel: info.nextAvailableModel } : {}),
+			blockedModels: info.blockedModels,
+		})
+	}
 	const plan = (sessionID: string, state: SessionState, error: unknown, timeout = false) => {
 		if (disposed || state.cancelled || !streamHealthy) return
 		if (state.requestKind !== "primary") return
+		if (!timeout) recordQuotaFailure(sessionID, state, error)
 		if (!timeout && !isRetryableError(error, config.retry_on_errors, config.retryable_error_patterns)) return
 		if (state.pending) return state.pending
+		const fallbackChain = chain(state.agent)
 		const blockedProvider = isProviderWideRateLimitError(error) ? state.fallback.currentModel.split("/")[0] : undefined
-		const result = planFallback(sessionID, state.fallback, chain(state.agent), config, blockedProvider)
-		if (!result.success) return
+		const result = planFallback(
+			sessionID, state.fallback, fallbackChain, config, blockedProvider, refreshCooldowns()
+		)
+		if (!result.success) {
+			// Verified candidates exist but are all cooling down: own the terminal
+			// failure instead of starting another native backoff. An untrusted or
+			// empty inventory never suppresses native retry.
+			if (result.cooldown && fallbackChain.length > 0) {
+				reportCooldownExhausted(sessionID, state, result.cooldown)
+				logInfo("V2 cooldown exhausted all verified fallbacks", { sessionID, ...result.cooldown })
+			} else state.cooldownExhausted = undefined
+			return
+		}
+		state.cooldownExhausted = undefined
 		state.pending = result
 		state.pendingBlockedProvider = blockedProvider
 		clearTimer(state)
@@ -271,8 +514,14 @@ export async function setupV2(ctx: Plugin.Context) {
 			if (disposed || state.cancelled || state.pending !== pending) return
 			if (state.requestKind !== "primary") { clearPending(state); return }
 			if (!available(pending.newModel)) {
-				const refreshed = planFallback(sessionID, state.fallback, chain(state.agent), config, state.pendingBlockedProvider)
+				const fallbackChain = chain(state.agent)
+				const refreshed = planFallback(
+					sessionID, state.fallback, fallbackChain, config, state.pendingBlockedProvider, refreshCooldowns()
+				)
 				if (!refreshed.success) {
+					if (refreshed.cooldown && fallbackChain.length > 0) {
+						reportCooldownExhausted(sessionID, state, refreshed.cooldown)
+					}
 					clearPending(state)
 					state.active = false
 					state.awaitingExecution = false
@@ -283,7 +532,7 @@ export async function setupV2(ctx: Plugin.Context) {
 				pending = refreshed
 				state.pending = refreshed
 			}
-			await ctx.session.switchModel({ sessionID, model: parseModelRef(pending.newModel) }, { signal: controller.signal })
+			await switchModelInternal(sessionID, parseModelRef(pending.newModel), { signal: controller.signal })
 			if (disposed || state.cancelled || state.pending !== pending) return
 			// Commit before prompt admission: new step events can arrive before
 			// the admission promise returns, and must see the selected model.
@@ -327,8 +576,10 @@ export async function setupV2(ctx: Plugin.Context) {
 		state.awaitingExecution = false
 		state.recoveryFailed = false
 		state.terminalOutcome = undefined
+		state.cooldownExhausted = undefined
 		state.requestKind = "primary"
 		state.requestStartedAt = Date.now()
+		state.cooldownRequestID = Symbol("quota-request")
 		const token = Symbol("request")
 		state.requestToken = token
 		if (config.timeout_seconds <= 0 || !chain(state.agent).length) return
@@ -488,6 +739,14 @@ export async function setupV2(ctx: Plugin.Context) {
 				continue
 			}
 			finalSeen.add(deliveryKey)
+			if (state?.cooldownExhausted && !notice.includes(COOLDOWN_NOTICE_MARKER)) {
+				// Keep the host's single terminal notice; only enrich its text with
+				// the cooldown wait. Never add a second delivery.
+				const suffix = `\n${COOLDOWN_NOTICE_MARKER} ${state.cooldownExhausted.message}\n`
+				result += notice.replace(/(<\/background-result>)$/, `${suffix}$1`)
+				logInfo("V2 terminal subagent notice includes cooldown wait", { parentSessionID, childSessionID })
+				continue
+			}
 			result += notice
 		}
 		return result + text.slice(cursor)
@@ -525,6 +784,7 @@ export async function setupV2(ctx: Plugin.Context) {
 		const state = states.get(event.sessionID)
 		if (!state || state.requestKind !== "primary" || state.agent !== event.agent || state.fallback.currentModel !== modelName(event.model)) return
 		if (plan(event.sessionID, state, event.error)) event.decision = { retry: false }
+		else if (state.cooldownExhausted) event.decision = { retry: false }
 		else if (!disposed && !state.cancelled && streamHealthy && state.ownedExecution &&
 			isRetryableError(event.error, config.retry_on_errors, config.retryable_error_patterns)) {
 			// Once recovery owns this turn, exhaustion must reach the host's final
@@ -537,9 +797,16 @@ export async function setupV2(ctx: Plugin.Context) {
 		if (event.metadata?.[PLUGIN_NAME]) return
 		const state = states.get(event.sessionID)
 		if (state) state.parentCancelled = false
+		// Brand-new sessions (including native subagents) have no state yet:
+		// switch away from a globally cooled initial model before the host
+		// admits the prompt. Without a verified candidate nothing changes.
+		if (!state) {
+			await guardCooldownBeforeDispatch(event.sessionID)
+			return
+		}
 		// Steer/queue admission can happen while a model is still running.
 		// Recovery belongs to the next user turn, not the active request.
-		if (!state || state.active || state.dispatch) return
+		if (state.active || state.dispatch) return
 		try {
 			clearTimer(state)
 			clearPending(state)
@@ -552,8 +819,9 @@ export async function setupV2(ctx: Plugin.Context) {
 				return
 			}
 			const original = state.fallback.originalModel
-			if (original !== state.fallback.currentModel && !isModelInCooldown(original, state.fallback, config.cooldown_seconds)) {
-				await ctx.session.switchModel({ sessionID: event.sessionID, model: parseModelRef(original) })
+			if (original !== state.fallback.currentModel &&
+				!isModelInCooldown(original, state.fallback, config.cooldown_seconds, refreshCooldowns())) {
+				await switchModelInternal(event.sessionID, parseModelRef(original))
 				state.fallback = createFallbackState(original)
 			} else {
 				state.fallback.attemptCount = 0
@@ -575,6 +843,19 @@ export async function setupV2(ctx: Plugin.Context) {
 		if (!("sessionID" in data)) return
 		const sessionID = data.sessionID
 		if (compaction?.isInternal(sessionID)) return
+		if (event.type === "session.model.selected") {
+			// An expected internal transition is not a user choice: keep cooldowns.
+			if (consumeModelSwitchMarker(sessionID, event.data.model)) return
+			const key = canonicalizeModelKey(modelName(event.data.model))
+			if (!key) return
+			// A manual selection (any variant of it) releases only that model.
+			const cleared = clearCooldowns(key)
+			if (cleared.length) {
+				cooldowns = readCooldownSnapshot()
+				logInfo("V2 manual model selection cleared cooldown", { sessionID, model: key, cleared })
+			}
+			return
+		}
 		if (event.type === "session.step.started") {
 			if (!event.location && !states.has(sessionID)) return
 			const state = track(sessionID, event.data.agent, event.data.model)
@@ -689,6 +970,7 @@ export async function setupV2(ctx: Plugin.Context) {
 					const state = states.get(sessionID)
 					return Boolean(state && !state.cancelled && (state.pending || state.dispatch || state.fallback.attemptCount > 0 || (state.active && chain(state.agent).length)))
 				},
+				cooldownFailure: (sessionID) => states.get(sessionID)?.cooldownExhausted?.message,
 				async waitForFallback(sessionID, signal, notBeforeMs) {
 					const abort = AbortSignal.any([signal, controller.signal])
 					while (!abort.aborted) {
@@ -771,6 +1053,18 @@ export async function setupV2(ctx: Plugin.Context) {
 				state.requestKind = event.kind
 			}
 		}))
+		registrations.push(await ctx.session.hook("http.response", (event) => {
+			// Only primary model traffic can drive this plugin's fallback. Title and
+			// generate requests share the session but must never contribute headers.
+			if (disposed || event.kind !== "primary") return
+			const state = states.get(event.sessionID)
+			const model = modelName(event.model)
+			if (!state || state.fallback.currentModel !== model) return
+			const headers = event.response?.headers
+			if (!hasQuotaResetHeader(headers)) return
+			// Header-only: never touch response.body, which may stream indefinitely.
+			quotaSignals.set(quotaSignalKey(event.sessionID, event.kind, model), { headers, at: Date.now() })
+		}))
 		registrations.push(await ctx.session.hook("retry", retry))
 		registrations.push(await ctx.session.hook("prompt", prompt))
 	} catch (error) {
@@ -800,6 +1094,22 @@ export async function setupV2(ctx: Plugin.Context) {
 		}
 	})()
 	const cleanupInterval = setInterval(() => {
+		const now = Date.now()
+		const cutoff = now - QUOTA_SIGNAL_TTL_MS
+		let expiredSignals = 0
+		let oldestExpiredSignalMs = 0
+		for (const [key, signal] of quotaSignals) {
+			if (signal.at >= cutoff) continue
+			quotaSignals.delete(key)
+			expiredSignals++
+			oldestExpiredSignalMs = Math.max(oldestExpiredSignalMs, now - signal.at)
+		}
+		// One aggregate line per cleanup cycle: individual signals can be many,
+		// and each is already diagnosed when a request tries to consume it.
+		if (expiredSignals) {
+			logInfo("V2 expired quota signals discarded", { count: expiredSignals, oldestAgeMs: oldestExpiredSignalMs })
+		}
+		pruneModelSwitchMarkers(now)
 		for (const [id, state] of states) {
 			if (!state.active && !state.awaitingExecution && !state.dispatch && !state.timer && Date.now() - state.lastAccess > 30 * 60 * 1000) {
 				states.delete(id)
@@ -823,6 +1133,8 @@ export async function setupV2(ctx: Plugin.Context) {
 		states.clear()
 		subagentNotices.clear()
 		subagentTerminals.clear()
+		quotaSignals.clear()
+		expectedModelSwitches.length = 0
 		await Promise.all(registrations.map((registration) => registration.dispose()))
 	}
 }

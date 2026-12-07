@@ -2,6 +2,12 @@ import type { FallbackPluginConfig } from "./types"
 
 export const PLUGIN_NAME = "opencode-fallback"
 
+/** Cooldown for a generic rate-limit/quota error with no reset signal. */
+export const RATE_LIMIT_COOLDOWN_MS = 60 * 60 * 1000
+
+/** Cooldown when the provider identifies a quota tied to a 5-hour window. */
+export const FIVE_HOUR_QUOTA_COOLDOWN_MS = 5 * 60 * 60 * 1000
+
 export const DEFAULT_CONFIG: Required<FallbackPluginConfig> = {
 	enabled: true,
 	retry_on_errors: [401, 402, 429, 500, 502, 503, 504],

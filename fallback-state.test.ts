@@ -6,12 +6,31 @@ import {
 	prepareFallback,
 	planFallback,
 	commitFallback,
+	selectFallbackCandidate,
 	snapshotFallbackState,
 	restoreFallbackState,
 	recoverToOriginal,
 } from "./fallback-state"
 import { DEFAULT_CONFIG } from "./constants"
-import type { FallbackState } from "./types"
+import type { FallbackState, GlobalCooldownSnapshot } from "./types"
+
+function globalSnapshot(entries: Record<string, number>): GlobalCooldownSnapshot {
+	return {
+		entries: Object.fromEntries(
+			Object.entries(entries).map(([model, expiresAt]) => [model, { expiresAt }])
+		),
+	}
+}
+
+function withFixedNow<T>(now: number, run: () => T): T {
+	const original = Date.now
+	Date.now = () => now
+	try {
+		return run()
+	} finally {
+		Date.now = original
+	}
+}
 
 describe("fallback-state", () => {
 	describe("#given createFallbackState", () => {
@@ -457,6 +476,60 @@ describe("fallback-state", () => {
 				expect(state.failedModels.get("anthropic/claude-opus-4-6")).toBe(failedTimestamp)
 			})
 		})
+
+		describe("#when originalModel is globally cooled down", () => {
+			test("#then returns false even without a session cooldown", () => {
+				const now = 1_000_000
+				const state = createFallbackState("anthropic/claude-opus-4-6")
+				state.currentModel = "google/model-a"
+				state.fallbackIndex = 0
+				state.attemptCount = 1
+				const snapshot = globalSnapshot({ "anthropic/claude-opus-4-6": now + 30_000 })
+
+				const result = recoverToOriginal(state, 60, snapshot, now)
+
+				expect(result).toBe(false)
+				expect(state.currentModel).toBe("google/model-a")
+				expect(state.fallbackIndex).toBe(0)
+				expect(state.attemptCount).toBe(1)
+			})
+
+			test("#then recovers once the global entry expires", () => {
+				const now = 1_000_000
+				const state = createFallbackState("anthropic/claude-opus-4-6")
+				state.currentModel = "google/model-a"
+				state.fallbackIndex = 0
+				state.attemptCount = 1
+				const snapshot = globalSnapshot({ "anthropic/claude-opus-4-6": now + 30_000 })
+
+				const result = recoverToOriginal(state, 60, snapshot, now + 30_000)
+
+				expect(result).toBe(true)
+				expect(state.currentModel).toBe("anthropic/claude-opus-4-6")
+			})
+
+			test("#then a variant original shares the canonical global cooldown", () => {
+				const now = 1_000_000
+				const state = createFallbackState("google/model-a#high")
+				state.currentModel = "openai/model-b"
+				state.fallbackIndex = 0
+				const snapshot = globalSnapshot({ "google/model-a": now + 30_000 })
+
+				expect(recoverToOriginal(state, 60, snapshot, now)).toBe(false)
+				expect(state.currentModel).toBe("openai/model-b")
+			})
+
+			test("#then a variant session cooldown also blocks recovery", () => {
+				const now = 1_000_000
+				const state = createFallbackState("google/model-a#high")
+				state.currentModel = "openai/model-b"
+				state.fallbackIndex = 0
+				state.failedModels.set("google/model-a#low", now)
+
+				expect(recoverToOriginal(state, 60, undefined, now)).toBe(false)
+				expect(state.currentModel).toBe("openai/model-b")
+			})
+		})
 	})
 
 	describe("#given planFallback", () => {
@@ -653,6 +726,351 @@ describe("fallback-state", () => {
 					commitFallback(state, plan3)
 				}
 				expect(state.attemptCount).toBe(3)
+			})
+		})
+	})
+
+	describe("#given global cooldowns", () => {
+		describe("#when a fresh session plans against a global snapshot", () => {
+			test("#then globally cooled models are skipped even with empty failedModels", () => {
+				const now = 1_000_000
+				const state = createFallbackState("anthropic/claude-opus-4-6")
+				const snapshot = globalSnapshot({ "google/model-a": now + 60_000 })
+
+				withFixedNow(now, () => {
+					expect(state.failedModels.size).toBe(0)
+					expect(
+						findNextAvailableFallback(
+							state,
+							["google/model-a", "openai/model-b"],
+							60,
+							undefined,
+							snapshot
+						)
+					).toBe("openai/model-b")
+				})
+			})
+		})
+
+		describe("#when session and global cooldowns overlap", () => {
+			test("#then both sources are combined without mutating either", () => {
+				const now = 1_000_000
+				const state = createFallbackState("anthropic/claude-opus-4-6")
+				state.failedModels.set("google/model-a", now - 1_000)
+				const snapshot = globalSnapshot({ "openai/model-b": now + 30_000 })
+				const failedBefore = new Map(state.failedModels)
+				const entriesBefore = structuredClone(snapshot.entries)
+
+				withFixedNow(now, () => {
+					expect(
+						findNextAvailableFallback(
+							state,
+							["google/model-a", "openai/model-b", "github/model-c"],
+							60,
+							undefined,
+							snapshot
+						)
+					).toBe("github/model-c")
+				})
+
+				expect(state.failedModels).toEqual(failedBefore)
+				expect(snapshot.entries).toEqual(entriesBefore)
+			})
+		})
+
+		describe("#when a variant is cooling down", () => {
+			test("#then variants share the session cooldown via canonical key", () => {
+				const now = 1_000_000
+				const state = createFallbackState("anthropic/claude-opus-4-6")
+				state.failedModels.set("google/model-a#low", now)
+
+				withFixedNow(now, () => {
+					expect(
+						findNextAvailableFallback(state, ["google/model-a#high", "openai/model-b"], 60)
+					).toBe("openai/model-b")
+					expect(isModelInCooldown("google/model-a#high", state, 60)).toBe(true)
+				})
+			})
+
+			test("#then variants share the global cooldown via canonical key", () => {
+				const now = 1_000_000
+				const state = createFallbackState("anthropic/claude-opus-4-6")
+				const snapshot = globalSnapshot({ "google/model-a": now + 30_000 })
+
+				withFixedNow(now, () => {
+					expect(
+						findNextAvailableFallback(
+							state,
+							["google/model-a#high", "openai/model-b"],
+							60,
+							undefined,
+							snapshot
+						)
+					).toBe("openai/model-b")
+					expect(isModelInCooldown("google/model-a#high", state, 60, snapshot)).toBe(true)
+				})
+			})
+		})
+
+		describe("#when every remaining candidate is cooling down", () => {
+			test("#then the selection reports the nearest structured expiry", () => {
+				const now = 1_000_000
+				const state = createFallbackState("anthropic/claude-opus-4-6")
+				const snapshot = globalSnapshot({
+					"google/model-a": now + 30_000,
+					"openai/model-b": now + 10_000,
+				})
+
+				withFixedNow(now, () => {
+					const selection = selectFallbackCandidate(
+						state,
+						["google/model-a", "openai/model-b"],
+						60,
+						undefined,
+						snapshot
+					)
+
+					expect(selection.model).toBeUndefined()
+					expect(selection.cooldown).toEqual({
+						nextAvailableAt: now + 10_000,
+						nextAvailableModel: "openai/model-b",
+						blockedModels: ["google/model-a", "openai/model-b"],
+					})
+				})
+			})
+
+			test("#then a model blocked in both sources becomes available at the later expiry", () => {
+				const now = 1_000_000
+				const state = createFallbackState("anthropic/claude-opus-4-6")
+				// Session expiry is now + 60s; the global entry clears earlier.
+				state.failedModels.set("google/model-a", now)
+				const snapshot = globalSnapshot({
+					"google/model-a": now + 10_000,
+					"openai/model-b": now + 20_000,
+				})
+
+				withFixedNow(now, () => {
+					const selection = selectFallbackCandidate(
+						state,
+						["google/model-a", "openai/model-b"],
+						60,
+						undefined,
+						snapshot
+					)
+
+					// google/model-a is still blocked by its session cooldown until now + 60s,
+					// so the nearest availability belongs to openai/model-b.
+					expect(selection.cooldown?.nextAvailableAt).toBe(now + 20_000)
+					expect(selection.cooldown?.nextAvailableModel).toBe("openai/model-b")
+				})
+			})
+		})
+
+		describe("#when planFallback runs with global cooldowns", () => {
+			test("#then the failure carries the cooldown info and does not mutate state", () => {
+				const now = 1_000_000
+				const state = createFallbackState("anthropic/claude-opus-4-6")
+				const snapshot = globalSnapshot({ "google/model-a": now + 30_000 })
+				const before = snapshotFallbackState(state)
+
+				withFixedNow(now, () => {
+					const plan = planFallback(
+						"ses_1",
+						state,
+						["google/model-a"],
+						DEFAULT_CONFIG,
+						undefined,
+						snapshot
+					)
+
+					expect(plan.success).toBe(false)
+					if (!plan.success) {
+						expect(plan.cooldown).toEqual({
+							nextAvailableAt: now + 30_000,
+							nextAvailableModel: "google/model-a",
+							blockedModels: ["google/model-a"],
+						})
+						expect(plan.error).toContain("No available fallback models")
+					}
+				})
+
+				expect(snapshotFallbackState(state)).toEqual(before)
+			})
+
+			test("#then max_fallback_attempts still wins over cooldown reporting", () => {
+				const state = createFallbackState("anthropic/claude-opus-4-6")
+				state.attemptCount = DEFAULT_CONFIG.max_fallback_attempts
+
+				const plan = planFallback(
+					"ses_1",
+					state,
+					["google/model-a"],
+					DEFAULT_CONFIG,
+					undefined,
+					globalSnapshot({ "google/model-a": Date.now() + 30_000 })
+				)
+
+				expect(plan.success).toBe(false)
+				if (!plan.success) {
+					expect(plan.maxAttemptsReached).toBe(true)
+					expect(plan.cooldown).toBeUndefined()
+				}
+			})
+
+			test("#then a globally cooled model is not planned and plan/commit stays intact", () => {
+				const now = 1_000_000
+				const state = createFallbackState("anthropic/claude-opus-4-6")
+				const snapshot = globalSnapshot({ "google/model-a": now + 30_000 })
+
+				withFixedNow(now, () => {
+					const plan = planFallback(
+						"ses_1",
+						state,
+						["google/model-a", "openai/model-b"],
+						DEFAULT_CONFIG,
+						undefined,
+						snapshot
+					)
+
+					expect(plan.success).toBe(true)
+					if (!plan.success) return
+					expect(plan.newModel).toBe("openai/model-b")
+					expect(commitFallback(state, plan)).toBe(true)
+					expect(state.currentModel).toBe("openai/model-b")
+					expect(state.fallbackIndex).toBe(1)
+					expect(state.attemptCount).toBe(1)
+				})
+			})
+		})
+
+		describe("#when prepareFallback runs with global cooldowns", () => {
+			test("#then forwards cooldown info on failure", () => {
+				const now = 1_000_000
+				const state = createFallbackState("anthropic/claude-opus-4-6")
+				const snapshot = globalSnapshot({ "google/model-a": now + 30_000 })
+
+				withFixedNow(now, () => {
+					const result = prepareFallback(
+						"ses_1",
+						state,
+						["google/model-a"],
+						DEFAULT_CONFIG,
+						undefined,
+						snapshot
+					)
+
+					expect(result.success).toBe(false)
+					expect(result.cooldown?.nextAvailableAt).toBe(now + 30_000)
+					expect(state.currentModel).toBe("anthropic/claude-opus-4-6")
+				})
+			})
+		})
+
+		describe("#when blockedProvider and current model exclusion are also active", () => {
+			test("#then they are preserved alongside global cooldowns", () => {
+				const now = 1_000_000
+				const state = createFallbackState("openai/model-b")
+				state.currentModel = "openai/model-b"
+				const snapshot = globalSnapshot({ "github/model-c": now + 30_000 })
+
+				withFixedNow(now, () => {
+					expect(
+						findNextAvailableFallback(
+							state,
+							[
+								"openai/model-b",
+								"system.ai/model-x",
+								"github/model-c",
+								"google/model-a",
+							],
+							60,
+							"system.ai",
+							snapshot
+						)
+					).toBe("google/model-a")
+				})
+			})
+		})
+
+		describe("#when a global entry already expired", () => {
+			test("#then it no longer blocks the model", () => {
+				const now = 1_000_000
+				const state = createFallbackState("anthropic/claude-opus-4-6")
+				const snapshot = globalSnapshot({ "google/model-a": now - 1 })
+
+				withFixedNow(now, () => {
+					expect(
+						findNextAvailableFallback(state, ["google/model-a"], 60, undefined, snapshot)
+					).toBe("google/model-a")
+				})
+			})
+		})
+	})
+
+	describe("#given an injected clock", () => {
+		describe("#when selectFallbackCandidate receives now", () => {
+			test("#then session cooldown is evaluated against the injected clock", () => {
+				const failedAt = 1_000_000
+				const state = createFallbackState("anthropic/claude-opus-4-6")
+				state.failedModels.set("google/model-a", failedAt)
+
+				expect(
+					selectFallbackCandidate(state, ["google/model-a"], 60, undefined, undefined, failedAt + 59_999)
+						.model
+				).toBeUndefined()
+				expect(
+					selectFallbackCandidate(state, ["google/model-a"], 60, undefined, undefined, failedAt + 60_000)
+						.model
+				).toBe("google/model-a")
+			})
+
+			test("#then the global snapshot is evaluated against the injected clock", () => {
+				const now = 1_000_000
+				const state = createFallbackState("anthropic/claude-opus-4-6")
+				const snapshot = globalSnapshot({ "google/model-a#high": now + 10_000 })
+
+				expect(
+					selectFallbackCandidate(state, ["google/model-a#low"], 60, undefined, snapshot, now).model
+				).toBeUndefined()
+				expect(
+					selectFallbackCandidate(state, ["google/model-a#low"], 60, undefined, snapshot, now + 10_000)
+						.model
+				).toBe("google/model-a#low")
+			})
+		})
+
+		describe("#when planFallback receives now", () => {
+			test("#then the injected clock decides global cooldown availability", () => {
+				const now = 1_000_000
+				const state = createFallbackState("anthropic/claude-opus-4-6")
+				const snapshot = globalSnapshot({ "google/model-a": now + 10_000 })
+
+				const blocked = planFallback(
+					"ses_1",
+					state,
+					["google/model-a"],
+					DEFAULT_CONFIG,
+					undefined,
+					snapshot,
+					now
+				)
+				const available = planFallback(
+					"ses_1",
+					state,
+					["google/model-a"],
+					DEFAULT_CONFIG,
+					undefined,
+					snapshot,
+					now + 10_000
+				)
+
+				expect(blocked.success).toBe(false)
+				if (!blocked.success) {
+					expect(blocked.cooldown?.nextAvailableAt).toBe(now + 10_000)
+				}
+				expect(available.success).toBe(true)
+				expect(state.currentModel).toBe("anthropic/claude-opus-4-6")
+				expect(state.attemptCount).toBe(0)
 			})
 		})
 	})

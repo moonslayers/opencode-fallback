@@ -37,6 +37,27 @@ export interface FallbackResult {
 	newModel?: string
 	error?: string
 	maxAttemptsReached?: boolean
+	/** Structured cooldown wait when no candidate is available yet. */
+	cooldown?: FallbackCooldownInfo
+}
+
+/** Minimal, already-loaded view of the global cooldown store.
+ *  `CooldownSnapshot` from cooldown-store is structurally compatible. */
+export interface GlobalCooldownSnapshot {
+	/** Canonical `provider/model` key -> cooldown metadata. */
+	entries: Record<string, { expiresAt: number }>
+	/** Epoch milliseconds when the snapshot was read (informational). */
+	readAt?: number
+}
+
+/** Structured cooldown wait reported when planning exhausts candidates. */
+export interface FallbackCooldownInfo {
+	/** Earliest epoch-ms time at which a blocked candidate becomes available. */
+	nextAvailableAt: number
+	/** Canonical `provider/model` key that becomes available first. */
+	nextAvailableModel?: string
+	/** Distinct canonical keys blocked by cooldown during this scan. */
+	blockedModels: string[]
 }
 
 /** Returned by planFallback — describes what to do but does NOT mutate state. */
@@ -51,6 +72,8 @@ export interface FallbackPlanFailure {
 	success: false
 	error: string
 	maxAttemptsReached?: boolean
+	/** Present when no candidate remained because of session/global cooldowns. */
+	cooldown?: FallbackCooldownInfo
 }
 
 export type MessagePart = { type: string } & Record<string, unknown>

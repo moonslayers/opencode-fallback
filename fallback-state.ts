@@ -1,4 +1,13 @@
-import type { FallbackState, FallbackResult, FallbackPluginConfig, FallbackPlan, FallbackPlanFailure } from "./types"
+import type {
+	FallbackState,
+	FallbackResult,
+	FallbackPluginConfig,
+	FallbackPlan,
+	FallbackPlanFailure,
+	FallbackCooldownInfo,
+	GlobalCooldownSnapshot,
+} from "./types"
+import { canonicalizeModelKey } from "./cooldown-store"
 import { logInfo } from "./logger"
 
 export interface FallbackStateSnapshot {
@@ -41,23 +50,103 @@ export function createFallbackState(originalModel: string): FallbackState {
 	}
 }
 
+/** Canonical `provider/model` key -> latest epoch-ms timestamp. */
+type CooldownIndex = Map<string, number>
+
+function indexSessionCooldowns(state: FallbackState): CooldownIndex {
+	const index: CooldownIndex = new Map()
+	for (const [model, failedAt] of state.failedModels) {
+		const key = canonicalizeModelKey(model)
+		if (!key || !Number.isFinite(failedAt)) continue
+		const existing = index.get(key)
+		if (existing === undefined || failedAt > existing) index.set(key, failedAt)
+	}
+	return index
+}
+
+function indexGlobalCooldowns(snapshot?: GlobalCooldownSnapshot): CooldownIndex {
+	const index: CooldownIndex = new Map()
+	if (!snapshot) return index
+	for (const [model, entry] of Object.entries(snapshot.entries)) {
+		const key = canonicalizeModelKey(model)
+		if (!key || !entry || !Number.isFinite(entry.expiresAt)) continue
+		const existing = index.get(key)
+		if (existing === undefined || entry.expiresAt > existing) index.set(key, entry.expiresAt)
+	}
+	return index
+}
+
+/**
+ * Effective epoch-ms expiry for a model across session and global cooldowns.
+ * Returns undefined when neither source blocks it. When both block, the later
+ * expiry wins because the model becomes available only once both clear.
+ * Variants share entries through canonical `provider/model` keys.
+ */
+export function modelCooldownExpiry(
+	model: string,
+	state: FallbackState,
+	cooldownSeconds: number,
+	globalCooldowns?: GlobalCooldownSnapshot,
+	now: number = Date.now(),
+): number | undefined {
+	const key = canonicalizeModelKey(model)
+	if (!key) return undefined
+
+	const failedAt = indexSessionCooldowns(state).get(key)
+	const sessionExpiry = failedAt === undefined ? undefined : failedAt + cooldownSeconds * 1000
+	const globalExpiry = indexGlobalCooldowns(globalCooldowns).get(key)
+
+	const active = [sessionExpiry, globalExpiry].filter(
+		(expiry): expiry is number => expiry !== undefined && expiry > now
+	)
+	if (active.length === 0) return undefined
+	return Math.max(...active)
+}
+
 export function isModelInCooldown(
 	model: string,
 	state: FallbackState,
-	cooldownSeconds: number
+	cooldownSeconds: number,
+	globalCooldowns?: GlobalCooldownSnapshot
 ): boolean {
-	const failedAt = state.failedModels.get(model)
-	if (failedAt === undefined) return false
-	const cooldownMs = cooldownSeconds * 1000
-	return Date.now() - failedAt < cooldownMs
+	return modelCooldownExpiry(model, state, cooldownSeconds, globalCooldowns) !== undefined
 }
 
-export function findNextAvailableFallback(
+export interface FallbackCandidateSelection {
+	/** First selectable candidate, when one exists. */
+	model?: string
+	/** Present when every remaining candidate was blocked by a cooldown. */
+	cooldown?: FallbackCooldownInfo
+}
+
+/**
+ * Pure candidate scan over the remaining fallback chain. Session-local
+ * cooldowns and an already-loaded global snapshot are combined by canonical
+ * key; neither source is mutated.
+ */
+export function selectFallbackCandidate(
 	state: FallbackState,
 	fallbackModels: string[],
 	cooldownSeconds: number,
-	blockedProvider?: string
-): string | undefined {
+	blockedProvider?: string,
+	globalCooldowns?: GlobalCooldownSnapshot,
+	now: number = Date.now()
+): FallbackCandidateSelection {
+	const sessionCooldowns = indexSessionCooldowns(state)
+	const globalCooldownIndex = indexGlobalCooldowns(globalCooldowns)
+	const blocked = new Map<string, number>()
+
+	const cooldownExpiry = (key: string): number | undefined => {
+		const failedAt = sessionCooldowns.get(key)
+		const sessionExpiry = failedAt === undefined ? undefined : failedAt + cooldownSeconds * 1000
+		const globalExpiry = globalCooldownIndex.get(key)
+		const active = [sessionExpiry, globalExpiry].filter(
+			(expiry): expiry is number => expiry !== undefined && expiry > now
+		)
+		if (active.length === 0) return undefined
+		return Math.max(...active)
+	}
+
 	for (let i = state.fallbackIndex + 1; i < fallbackModels.length; i++) {
 		const candidate = fallbackModels[i]
 		// Never select the model that is currently failing — that would
@@ -70,12 +159,57 @@ export function findNextAvailableFallback(
 			logInfo(`Skipping fallback model on rate-limited provider: ${candidate}`)
 			continue
 		}
-		if (!isModelInCooldown(candidate, state, cooldownSeconds)) {
-			return candidate
-		}
-		logInfo(`Skipping fallback model in cooldown: ${candidate} (index ${i})`)
+
+		const key = canonicalizeModelKey(candidate)
+		const expiry = cooldownExpiry(key)
+		if (expiry === undefined) return { model: candidate }
+
+		const existing = blocked.get(key)
+		if (existing === undefined || expiry < existing) blocked.set(key, expiry)
+		logInfo(
+			`Skipping fallback model in cooldown: ${candidate} (index ${i}, until ${new Date(expiry).toISOString()})`
+		)
 	}
-	return undefined
+
+	if (blocked.size === 0) return {}
+
+	let nextAvailableAt = Number.POSITIVE_INFINITY
+	let nextAvailableModel: string | undefined
+	for (const [key, expiry] of blocked) {
+		if (
+			expiry < nextAvailableAt ||
+			(expiry === nextAvailableAt && nextAvailableModel !== undefined && key < nextAvailableModel)
+		) {
+			nextAvailableAt = expiry
+			nextAvailableModel = key
+		}
+	}
+
+	return {
+		cooldown: {
+			nextAvailableAt,
+			...(nextAvailableModel ? { nextAvailableModel } : {}),
+			blockedModels: [...blocked.keys()].sort(),
+		},
+	}
+}
+
+export function findNextAvailableFallback(
+	state: FallbackState,
+	fallbackModels: string[],
+	cooldownSeconds: number,
+	blockedProvider?: string,
+	globalCooldowns?: GlobalCooldownSnapshot,
+	now?: number
+): string | undefined {
+	return selectFallbackCandidate(
+		state,
+		fallbackModels,
+		cooldownSeconds,
+		blockedProvider,
+		globalCooldowns,
+		now
+	).model
 }
 
 function applyFallbackPlan(
@@ -95,8 +229,19 @@ export function prepareFallback(
 	state: FallbackState,
 	fallbackModels: string[],
 	config: Required<FallbackPluginConfig>,
+	blockedProvider?: string,
+	globalCooldowns?: GlobalCooldownSnapshot,
+	now?: number
 ): FallbackResult {
-	const plan = planFallback(sessionID, state, fallbackModels, config)
+	const plan = planFallback(
+		sessionID,
+		state,
+		fallbackModels,
+		config,
+		blockedProvider,
+		globalCooldowns,
+		now
+	)
 	if (!plan.success) {
 		return plan
 	}
@@ -115,6 +260,8 @@ export function planFallback(
 	fallbackModels: string[],
 	config: Required<FallbackPluginConfig>,
 	blockedProvider?: string,
+	globalCooldowns?: GlobalCooldownSnapshot,
+	now: number = Date.now()
 ): FallbackPlan | FallbackPlanFailure {
 	if (state.attemptCount >= config.max_fallback_attempts) {
 		logInfo(`Max fallback attempts reached for session ${sessionID} (${state.attemptCount})`)
@@ -125,13 +272,24 @@ export function planFallback(
 		}
 	}
 
-	const nextModel = findNextAvailableFallback(state, fallbackModels, config.cooldown_seconds, blockedProvider)
+	const selection = selectFallbackCandidate(
+		state,
+		fallbackModels,
+		config.cooldown_seconds,
+		blockedProvider,
+		globalCooldowns,
+		now
+	)
+	const nextModel = selection.model
 
 	if (!nextModel) {
 		logInfo(`No available fallback models for session ${sessionID}`)
 		return {
 			success: false,
-			error: "No available fallback models (all in cooldown or exhausted)",
+			error: selection.cooldown
+				? `No available fallback models (next available at ${new Date(selection.cooldown.nextAvailableAt).toISOString()})`
+				: "No available fallback models (all in cooldown or exhausted)",
+			...(selection.cooldown ? { cooldown: selection.cooldown } : {}),
 		}
 	}
 
@@ -171,10 +329,14 @@ export function commitFallback(
 
 export function recoverToOriginal(
 	state: FallbackState,
-	cooldownSeconds: number
+	cooldownSeconds: number,
+	globalCooldowns?: GlobalCooldownSnapshot,
+	now: number = Date.now()
 ): boolean {
 	if (state.currentModel === state.originalModel) return false
-	if (isModelInCooldown(state.originalModel, state, cooldownSeconds)) return false
+	if (modelCooldownExpiry(state.originalModel, state, cooldownSeconds, globalCooldowns, now) !== undefined) {
+		return false
+	}
 
 	state.currentModel = state.originalModel
 	state.fallbackIndex = -1

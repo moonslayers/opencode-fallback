@@ -8,7 +8,7 @@ Automatic model fallback plugin for [OpenCode](https://github.com/sst/opencode).
 - **Per-agent chains** — each agent can have its own ordered list of fallback models
 - **Global fallback chain** — a single shared chain for agents that don't define their own
 - **TTFT timeout** — aborts models that produce no tokens within a configurable window; models that are actively streaming are never interrupted
-- **Cooldown & auto-recovery** — failed models enter cooldown and the plugin automatically switches back to the primary once it recovers
+- **Cooldown & auto-recovery** — failed models enter cooldown; on v2, quota/rate-limit cooldowns persist across agents, sessions, and projects, and the plugin automatically switches back to the primary once it recovers
 - **Custom retryable patterns** — extend the built-in error matching with your own regex patterns
 - **Toast notifications** — optional UI feedback when models are switched, with a v2 CLI companion
 - **Compaction fallback** — retries summary generation on backup models without duplicating the original task
@@ -116,8 +116,9 @@ also loses this plugin's in-memory background delivery jobs; restart when idle.
   remains, the real error passes through unchanged.
 - Explicit background calls (`background: true`) return a native-shaped running
   result immediately, so the parent turn finishes and accepts new prompts while
-  the child is pending. All subagents retain `parentID` and use native execution;
-  no parentless children are created and none are archived. The host emits a
+  the child is pending. All background subagents retain `parentID` and use
+  native execution; no parentless background children are created and none are
+  archived. The host emits a
   single final native `<background-result>` delivery. While fallback is active,
   intermediate host error/cancelled reports are rewritten in the model context.
   There is no synthetic delivery for native children. If reading `parentID` fails
@@ -165,6 +166,61 @@ model. Removed temporary children do not retain attempt costs in session usage;
 returned tokens may be priced against the original compaction model by the host.
 Provider-specific
 state is retained only when the original model produced the summary.
+
+### V2 global quota cooldowns
+
+V2 keeps quota and rate-limit cooldowns in a persistent store instead of only
+in session memory. The store is shared by every agent, session, OpenCode
+instance, and project on the machine, so a quota failure seen in one project
+makes that model unavailable elsewhere immediately. Cooldowns are keyed by the
+canonical `provider/model`: variants such as `provider/model#high` and
+`provider/model#default` share one entry. Only the expiry and reason are
+persisted; attempt counts and chain positions stay in the session.
+
+The backing file is
+`~/.config/opencode/opencode-fallback-cooldowns.json`. It is written
+atomically under an exclusive lock, so concurrent instances and projects can
+update it without losing entries.
+
+Only quota/rate-limit failures (HTTP 429, quota/rate-limit error text, or a
+matching error name) create a global cooldown. Its duration is resolved in
+this order:
+
+1. Provider reset signal: `Retry-After`/`x-retry-after`, then
+   `retry-after-ms`/`x-retry-after-ms`, then reset headers such as
+   `anthropic-ratelimit-*-reset`, `x-ratelimit-reset*`,
+   `x-rate-limit-reset*`, and `x-quota-reset*`.
+2. An explicit duration in the error text or response body (for example
+   "try again in 20 minutes").
+3. Five hours when the error identifies a quota tied to a five-hour window.
+4. One hour for a generic rate limit or quota error with no reset signal.
+
+`cooldown_seconds` still controls the session-local cooldown used for
+ordinary failures; when a session cooldown and a global one both apply, the
+later expiry wins.
+
+If every verified fallback candidate is cooling down, V2 owns the exhaustion
+and stops the host's native retry for that turn instead of starting another
+backoff loop on the last model. For subagents, the single terminal notice is
+annotated with `[Model cooldown active]` plus the next availability time, the
+next available model, and the blocked models; foreground child coordination
+surfaces the same wait message. In the main session, the plugin publishes an
+RPC/TUI notification (a toast when notifications are enabled) with the same
+next availability time, next available model, and blocked models; the notice is
+never added to the model conversation, and the turn still ends with the host's
+final failure.
+
+Manually selecting a model clears that model's cooldown, including all of its
+variants, and leaves other models' cooldowns intact. Internal fallback and
+recovery switches do not clear cooldowns.
+
+This store is V2-only. V1 keeps its existing in-session cooldown behavior, and
+V2 compaction or auxiliary requests do not write global cooldowns.
+
+A missing, empty, corrupt, or malformed cooldown file is treated as having no
+entries; invalid entries are ignored individually while valid ones are kept.
+Diagnostics such as `Ignoring corrupt cooldown store` are written to the plugin
+log at `~/.config/opencode/opencode-fallback.log`.
 
 ### V2 notification options
 
@@ -257,8 +313,10 @@ All fields are optional — omit any you want to keep at the default.
   // Default: 10
   "max_fallback_attempts": 10,
 
-  // How long (seconds) a failed model stays in cooldown before it can be
-  // used again. During cooldown the model is skipped in the chain.
+  // How long (seconds) a failed model stays in its session-local cooldown
+  // before it can be used again. During cooldown the model is skipped in the
+  // chain. V2 quota/rate-limit failures also use a persistent global cooldown
+  // shared across projects (see "V2 global quota cooldowns").
   // Default: 60
   "cooldown_seconds": 60,
 
@@ -283,9 +341,9 @@ All fields are optional — omit any you want to keep at the default.
 
   // Rewrite intermediate native subagent errors as fallback-in-progress notices
   // and omit stale duplicates after recovery. Final model failures pass through.
-  // Normal calls keep native child sessions. New background: true calls use an
-  // archived parentless child; resuming a native child keeps native delivery.
-  // Set false for raw native notices. Default: true.
+  // Normal and background calls keep native child sessions with their parentID;
+  // background children are not archived. Set false for raw native notices.
+  // Default: true.
   "foreground_task_fallback": true,
 
   // V2 only: allow compaction to fall back to other models. When false,

@@ -2,14 +2,14 @@ import type { Plugin } from "@opencode/plugin"
 import type { RpcRegistration } from "@opencode/plugin/promise/rpc"
 import type { FallbackPluginConfig } from "./types"
 import { DEFAULT_CONFIG } from "./constants"
-import { fallbackRpc, type FallbackNotificationKind } from "./fallback-rpc"
+import { fallbackRpc, type FallbackCooldownFields, type FallbackNotificationKind } from "./fallback-rpc"
 import { logError, logInfo } from "./logger"
 
-export interface FallbackNotifyInput {
+export interface FallbackNotifyInput extends FallbackCooldownFields {
 	sessionID: string
 	/** Model that failed, as "provider/id[#variant]". */
 	from: string
-	/** Model that was admitted, as "provider/id[#variant]". */
+	/** Model that was admitted, or the next available one for a cooldown notice. */
 	to: string
 	kind: FallbackNotificationKind
 }
@@ -54,8 +54,16 @@ export async function registerFallbackNotifications(
 				from: input.from,
 				to: input.to,
 				kind: input.kind,
+				// Omit absent cooldown fields so the payload stays byte-identical
+				// for ordinary fallback notifications.
+				...(input.nextAvailableAt !== undefined ? { nextAvailableAt: input.nextAvailableAt } : {}),
+				...(input.nextAvailableModel !== undefined ? { nextAvailableModel: input.nextAvailableModel } : {}),
+				...(input.blockedModels !== undefined ? { blockedModels: [...input.blockedModels] } : {}),
 			})
-			logInfo("V2 fallback notification emitted", { sessionID: input.sessionID, from: input.from, to: input.to, kind: input.kind })
+			logInfo("V2 fallback notification emitted", {
+				sessionID: input.sessionID, from: input.from, to: input.to, kind: input.kind,
+				...(input.nextAvailableAt !== undefined ? { nextAvailableAt: input.nextAvailableAt } : {}),
+			})
 		} catch (error) {
 			logError("V2 fallback notification failed", { sessionID: input.sessionID, error: String(error) })
 		}

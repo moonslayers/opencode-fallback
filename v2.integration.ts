@@ -3,6 +3,7 @@
 //   bun run v2.integration.ts --compaction [--hung-primary | --hung-backup | --cancel-compaction | --anthropic-backup] [--notifications]
 //   bun run v2.integration.ts --background-task [--hung-primary | --background-no-error | --background-exhausted | --native-reload | --native-cancel]
 //   bun run v2.integration.ts --background-resume
+//   bun run v2.integration.ts --shared-cooldown
 //   bun run v2.integration.ts --synthetic-contract
 //   bun run v2.integration.ts --streaming-tool-input
 // The host and both model responses are local; no provider credentials or billable calls.
@@ -40,9 +41,11 @@ const backgroundNoError = Bun.argv.includes("--background-no-error")
 const backgroundExhausted = Bun.argv.includes("--background-exhausted")
 const nativeCascade = Bun.argv.includes("--native-cascade")
 const nativeExhausted = Bun.argv.includes("--native-exhausted")
+// --shared-cooldown: consecutive subagents share persisted global cooldowns across a plugin reload.
+const sharedCooldown = Bun.argv.includes("--shared-cooldown")
 const foregroundCascade = Bun.argv.includes("--foreground-cascade") || nativeCascade
 const nativeForeground = Bun.argv.includes("--foreground-task") || Bun.argv.includes("--native-foreground") || foregroundCascade || nativeExhausted
-const foregroundTask = nativeForeground || backgroundScenario
+const foregroundTask = nativeForeground || backgroundScenario || sharedCooldown
 const markdownAgent = Bun.argv.includes("--markdown-agent")
 const compaction = Bun.argv.includes("--compaction")
 const cancelCompaction = Bun.argv.includes("--cancel-compaction")
@@ -76,6 +79,7 @@ assert.ok(!(nativeReload || nativeCancel) || (backgroundTask && !backgroundNoErr
 const streamingToolInput = Bun.argv.includes("--streaming-tool-input")
 assert.ok(!streamingToolInput || !(compaction || notifications || hungPrimaryFlag || hangingBackup || legacyConfig || markdownAgent || foregroundTask || backgroundScenario || anthropicBackup || syntheticContract), "--streaming-tool-input runs alone")
 assert.ok(!syntheticContract || !(backgroundScenario || compaction || tuiMode || notifications || hungPrimaryFlag || hangingBackup || legacyConfig || markdownAgent || anthropicBackup || nativeReload || nativeCancel), "--synthetic-contract runs alone")
+assert.ok(!sharedCooldown || !(backgroundScenario || compaction || tuiMode || notifications || hungPrimaryFlag || hangingBackup || legacyConfig || markdownAgent || anthropicBackup || syntheticContract || streamingToolInput || nativeReload || nativeCancel || foregroundCascade || nativeExhausted), "--shared-cooldown runs alone")
 // In compaction mode the initial turn must succeed, so --hung-primary hangs the compaction child instead.
 const hangingPrimary = hungPrimaryFlag && !compaction
 const compactionHangs = compaction && (hungPrimaryFlag || cancelCompaction)
@@ -90,7 +94,12 @@ const progressMarker = "V2_COMPLETED_READ_RESULT_RETAINED"
 // The answer the child is asked to give: the primary's own answer when it succeeds, else the backup's.
 const childAnswer = backgroundNoError ? "PRIMARY_RESULT" : "BACKUP_RESULT"
 const expectedParentFinal = nativeExhausted ? "PARENT_SAW_FAILURE" : "BACKUP_RESULT"
-const taskPrompt = hangingPrimary
+// The shared-cooldown scenario drives consecutive children with distinct tasks:
+// the first exhausts its chain, the second starts on the same cooled primary but
+// has a fresh verified candidate, and the third finds every candidate cooled.
+const secondaryTaskPrompt = "SHARED_COOLDOWN_SECOND_TASK"
+const tertiaryTaskPrompt = "SHARED_COOLDOWN_THIRD_TASK"
+const taskPrompt = sharedCooldown ? "SHARED_COOLDOWN_FIRST_TASK" : hangingPrimary
 	? `Reply with ${childAnswer}.`
 	: compaction ? `Read ${progressFile}, then reply with PRIMARY_DONE.` : `Read ${progressFile}, then reply with ${childAnswer}.`
 // Sent to the parent while its background child is still pending; must be answered without waiting for the child.
@@ -104,6 +113,9 @@ let primaryAttempts = 0
 let parentAttempts = 0
 let backgroundResumeStarted = false
 let backgroundResumeAcknowledged = false
+let sharedFirstStarted = false
+let sharedSecondStarted = false
+let sharedThirdStarted = false
 let runSucceeded = false
 let host: ReturnType<typeof Bun.spawn> | undefined
 let hostStdout: Promise<string> | undefined
@@ -247,6 +259,49 @@ const parentBackgroundResumeTurn = (body: any) => {
 	} }] }, "tool_calls")
 }
 
+// Three consecutive foreground children across a reload: the first exhausts its
+// chain and records global cooldowns; the second starts on that same cooled
+// primary but has a fresh verified candidate, so the pre-dispatch guard must
+// switch before its first call; the third finds every candidate cooled and must
+// end with a single terminal error carrying the next availability.
+const parentSharedCooldownTurn = (body: any) => {
+	const messages = body.messages ?? []
+	const text = JSON.stringify(messages).replace(/\\"/g, '"')
+	const lastUser = [...messages].reverse().find((message: any) => message?.role === "user")
+	const lastUserText = JSON.stringify(lastUser?.content ?? lastUser?.parts ?? "")
+	// Terminal child notices seen so far in this parent context, grouped by child description.
+	const terminalNotices = [...text.matchAll(/<(?:subagent|background-result)\b(?=[^>]*\bsessionID="([^"]+)")(?=[^>]*\bstate="(error|completed|cancelled)")[^>]*>/g)].map((match) => match[0])
+	const terminalFor = (description: string) => terminalNotices.filter((notice) => notice.includes(`description="${description}"`))
+	if (!sharedThirdStarted && lastUserText.includes(tertiaryTaskPrompt)) {
+		sharedThirdStarted = true
+		return stream("parent", { tool_calls: [{ index: 0, id: "call_v2_shared_cooldown_third", type: "function", function: {
+			name: "subagent", arguments: JSON.stringify({ agent: "fallback-regression-secondary", description: "Third child all candidates cooled", prompt: tertiaryTaskPrompt }),
+		} }] }, "tool_calls")
+	}
+	if (sharedThirdStarted) {
+		if (terminalFor("Third child all candidates cooled").length >= 1) return stream("parent", { content: "THIRD_CHILD_FAILED" }, "stop")
+		return stream("parent", { content: "THIRD_CHILD_RUNNING" }, "stop")
+	}
+	if (sharedSecondStarted) {
+		if (terminalFor("Second child fresh candidate").length >= 1) return stream("parent", { content: "SECOND_CHILD_COMPLETED" }, "stop")
+		return stream("parent", { content: "SECOND_CHILD_RUNNING" }, "stop")
+	}
+	if (lastUserText.includes(secondaryTaskPrompt)) {
+		sharedSecondStarted = true
+		return stream("parent", { tool_calls: [{ index: 0, id: "call_v2_shared_cooldown_second", type: "function", function: {
+			name: "subagent", arguments: JSON.stringify({ agent: "fallback-regression-shared", description: "Second child fresh candidate", prompt: secondaryTaskPrompt }),
+		} }] }, "tool_calls")
+	}
+	if (!sharedFirstStarted) {
+		sharedFirstStarted = true
+		return stream("parent", { tool_calls: [{ index: 0, id: "call_v2_shared_cooldown_first", type: "function", function: {
+			name: "subagent", arguments: JSON.stringify({ agent: "fallback-regression", description: "First child exhausts chain", prompt: taskPrompt }),
+		} }] }, "tool_calls")
+	}
+	if (terminalFor("First child exhausts chain").length >= 1) return stream("parent", { content: "FIRST_CHILD_FAILED" }, "stop")
+	return stream("parent", { content: "FIRST_CHILD_RUNNING" }, "stop")
+}
+
 // Parent of a background child. Turn 1 starts the child in background; turn 2 acknowledges the running result;
 // a probe prompt sent while the child is pending is answered directly; the delivered outcome gets a final answer.
 const parentBackgroundTurn = (body: any) => {
@@ -284,6 +339,7 @@ const mock = Bun.serve({
 		if (Object.hasOwn(body, "tools") && Array.isArray(body.tools) && body.tools.length === 0) {
 			return Response.json({ error: { type: "invalid_request_error", param: "tools", message: "tools must not be an empty array" } }, { status: 400 })
 		}
+		if (model === "parent" && sharedCooldown) return parentSharedCooldownTurn(body)
 		if (model === "parent" && backgroundResume) return parentBackgroundResumeTurn(body)
 		if (model === "parent" && backgroundTask) return parentBackgroundTurn(body)
 		if (model === "parent") {
@@ -314,6 +370,7 @@ const mock = Bun.serve({
 
 		if (model === "primary") {
 			primaryAttempts++
+			if (sharedCooldown) return rateLimit()
 			if (compaction) {
 				if (compacting) return compactionHangs ? hang(request, model) : rateLimit()
 				// The initial turn completes one real host tool round-trip before compaction starts.
@@ -335,7 +392,14 @@ const mock = Bun.serve({
 			return foregroundCascade ? modelRateLimit() : rateLimit()
 		}
 
-		assert.ok(model === "backup" || (hangingBackup && model === "backup2") || (foregroundCascade && (model === "backup2" || model === "backup3")), `Unexpected model request: ${JSON.stringify(body)}`)
+		if (model === "primary2") {
+			assert.ok(sharedCooldown, "primary2 is only configured for --shared-cooldown")
+			return rateLimit()
+		}
+		assert.ok(model === "backup" || (hangingBackup && model === "backup2") || (foregroundCascade && (model === "backup2" || model === "backup3")) || (sharedCooldown && (model === "backup2" || model === "backup3")), `Unexpected model request: ${JSON.stringify(body)}`)
+		if (sharedCooldown && model === "backup") return modelRateLimit()
+		if (sharedCooldown && model === "backup2") return rateLimit()
+		if (sharedCooldown && model === "backup3") return stream(model, { content: "FRESH_CANDIDATE_RESULT" }, "stop")
 		if (foregroundCascade && (model === "backup" || model === "backup2")) return modelRateLimit()
 		if ((backgroundExhausted || nativeExhausted) && model === "backup") return rateLimit()
 		if (backgroundTask && model === "backup") return gatedBackup(model)
@@ -410,12 +474,12 @@ try {
 	const installOutput = new Response(install.stderr).text()
 	assert.equal(await install.exited, 0, await installOutput)
 	const pluginOptions = {
-		fallback_models: ["mock-backup/backup", ...(hangingBackup || foregroundCascade ? ["mock-backup/backup2"] : []), ...(foregroundCascade ? ["mock-backup/backup3"] : [])],
+		fallback_models: ["mock-backup/backup", ...(hangingBackup || foregroundCascade || sharedCooldown ? ["mock-backup/backup2"] : []), ...(foregroundCascade ? ["mock-backup/backup3"] : [])],
 		timeout_seconds: cancelCompaction ? 30 : streamingToolInput ? 1 : hungPrimaryFlag || hangingBackup ? 3 : 10,
 		notify_on_fallback: notifications,
 		...(compaction ? { compaction_fallback: true } : {}),
 	}
-	const providerModels = Object.fromEntries(["primary", "backup", "backup2", "backup3", "parent"].map((id) => [id, {
+	const providerModels = Object.fromEntries(["primary", "primary2", "backup", "backup2", "backup3", "parent"].map((id) => [id, {
 		modelID: id,
 		name: `Local ${id}`,
 		limit: { context: 32000, output: 4096 },
@@ -437,7 +501,7 @@ try {
 				name: "Local primary fixture",
 				package: "@opencode/ai/providers/openai-compatible",
 				settings: { baseURL: `http://127.0.0.1:${mock.port}/v1`, apiKey: "local-test" },
-				models: { primary: providerModels.primary },
+				models: { primary: providerModels.primary, ...(sharedCooldown ? { primary2: providerModels.primary2 } : {}) },
 			},
 			"mock-backup": anthropicBackup ? {
 				// Native Anthropic provider, dummy key, same mock endpoint (/v1/messages). Output budget 1024 vs primary 4096.
@@ -449,11 +513,29 @@ try {
 				name: "Local backup fixture",
 				package: "@opencode/ai/providers/openai-compatible",
 				settings: { baseURL: `http://127.0.0.1:${mock.port}/v1`, apiKey: "local-test" },
-				models: { backup: providerModels.backup, ...(hangingBackup || foregroundCascade ? { backup2: providerModels.backup2 } : {}), ...(foregroundCascade ? { backup3: providerModels.backup3 } : {}) },
+				models: { backup: providerModels.backup, ...(hangingBackup || foregroundCascade || sharedCooldown ? { backup2: providerModels.backup2 } : {}), ...(foregroundCascade || sharedCooldown ? { backup3: providerModels.backup3 } : {}) },
 			},
 		},
 		[legacyConfig ? "agent" : "agents"]: {
 			...(foregroundTask ? { "parent-regression": { mode: "primary", model: "mock-parent/parent", steps: 8 } } : {}),
+			// A subagent on a fresh model proves cooled models stay untouched, and a
+			// subagent on the same cooled primary with a fresh per-agent candidate
+			// proves the pre-dispatch guard switches before the first call.
+			...(sharedCooldown ? {
+				"fallback-regression-secondary": {
+					description: "Integration-test subagent on a fresh model for shared cooldown",
+					mode: "subagent",
+					model: "mock/primary2",
+					steps: 8,
+				},
+				"fallback-regression-shared": {
+					description: "Integration-test subagent on a cooled primary with a fresh candidate",
+					mode: "subagent",
+					model: "mock/primary",
+					steps: 8,
+					request: { body: { fallback_models: ["mock-backup/backup3"] } },
+				},
+			} : {}),
 			// Legacy v1 compaction chain: a dedicated "compaction" agent, while the parent agent's chain is distinct and empty.
 			...(compaction && legacyConfig ? { compaction: { model: "mock/primary", fallback_models: ["mock-backup/backup"] } } : {}),
 			...(markdownAgent ? {} : { "fallback-regression": {
@@ -506,6 +588,30 @@ try {
 		...init,
 		headers: { ...authHeaders, ...(init.body ? { "content-type": "application/json" } : {}), ...init.headers },
 	})
+	// In-process plugin reload: the new setup generation must observe persisted state.
+	const pluginGenerations = async () => (await readFile(join(home, ".config", "opencode", "opencode-fallback.log"), "utf8"))
+		.split("\n").flatMap((line) => {
+			const marker = "V2 fallback plugin initialized "
+			const at = line.indexOf(marker)
+			if (at < 0) return []
+			const info = JSON.parse(line.slice(at + marker.length))
+			return info.directory === project ? [info] : []
+		})
+	const reloadPlugin = async () => {
+		const before = (await pluginGenerations()).at(-1)
+		assert.ok(before?.generationID, "Runtime generation marker was not logged")
+		const reload = Bun.spawnSync([hostBinary, "reload", "--server", baseUrl], { env: hostEnv, stdout: "pipe", stderr: "pipe", cwd: project })
+		const report: Record<string, unknown> = { exitCode: reload.exitCode, stdout: reload.stdout.toString().trim().slice(0, 400), stderr: reload.stderr.toString().trim().slice(0, 400) }
+		assert.equal(reload.exitCode, 0, `Native reload failed: ${JSON.stringify(report)}`)
+		const after = await waitUntil("a new plugin setup generation after native reload", async () => {
+			const current = (await pluginGenerations()).at(-1)
+			return current?.generationID !== before.generationID && current
+		}, 10000)
+		report.beforeGeneration = before.generationID
+		report.afterGeneration = after.generationID
+		report.moduleReimported = before.runtime.moduleID !== after.runtime.moduleID
+		return report
+	}
 	let serverInfo: any
 	for (let attempt = 0; attempt < 300; attempt++) {
 		try {
@@ -611,8 +717,9 @@ try {
 		}
 		return [...found.values()]
 	}
-	const userPromptCount = (transcript: any[]) =>
-		JSON.stringify(transcript.filter((message: any) => message.type === "user")).split(taskPrompt).length - 1
+	const userPromptOccurrences = (transcript: any[], prompt: string) =>
+		JSON.stringify(transcript.filter((message: any) => message.type === "user")).split(prompt).length - 1
+	const userPromptCount = (transcript: any[]) => userPromptOccurrences(transcript, taskPrompt)
 	const fallbackNotifications = () => notificationEvents
 		.filter((event) => event.type === "rpc.opencode-fallback.notification" && event.data?.sessionID === session.id)
 		.map((event) => event.data)
@@ -750,6 +857,7 @@ try {
 	let mode: string
 	let compactionReport: Record<string, unknown> | undefined
 	let backgroundReport: Record<string, unknown> | undefined
+	let sharedCooldownReport: Record<string, unknown> | undefined
 	let serializedTranscript = ""
 	let fallbackAnswered = true
 	let continuationPromptSent = !compaction
@@ -929,27 +1037,8 @@ try {
 			await probeParent("while the child is pending")
 			assert.equal((await subagentDeliveries(childID)).filter((d) => d.state !== "running" && d.state !== "error" && d.state !== "cancelled").length, 0, "Pending child delivered a final outcome before its fallback finished")
 			if (nativeReload) {
-				const generations = async () => (await readFile(join(home, ".config", "opencode", "opencode-fallback.log"), "utf8"))
-					.split("\n").flatMap((line) => {
-						const marker = "V2 fallback plugin initialized "
-						const at = line.indexOf(marker)
-						if (at < 0) return []
-						const info = JSON.parse(line.slice(at + marker.length))
-						return info.directory === project ? [info] : []
-					})
-				const before = (await generations()).at(-1)
-				assert.ok(before?.generationID, "Runtime generation marker was not logged")
 				// Native in-process reload against the isolated host, while the backup is still held.
-				const reload = Bun.spawnSync([hostBinary, "reload", "--server", baseUrl], { env: hostEnv, stdout: "pipe", stderr: "pipe", cwd: project })
-				reloadReport = { exitCode: reload.exitCode, stdout: reload.stdout.toString().trim().slice(0, 400), stderr: reload.stderr.toString().trim().slice(0, 400) }
-				assert.equal(reload.exitCode, 0, `Native reload failed: ${JSON.stringify(reloadReport)}`)
-				const after = await waitUntil("a new plugin setup generation after native reload", async () => {
-					const current = (await generations()).at(-1)
-					return current?.generationID !== before.generationID && current
-				}, 10000)
-				reloadReport.beforeGeneration = before.generationID
-				reloadReport.afterGeneration = after.generationID
-				reloadReport.moduleReimported = before.runtime.moduleID !== after.runtime.moduleID
+				reloadReport = await reloadPlugin()
 				await probeParent("after reload")
 				assert.equal((await subagentDeliveries(childID)).filter((d) => d.state !== "running" && d.state !== "error" && d.state !== "cancelled").length, 0, "Child delivered a final outcome during reload while its backup was held")
 			}
@@ -1045,6 +1134,169 @@ try {
 		assert.equal(userPromptCount(transcript), 1, "Durable transcript must store the original task exactly once")
 		assert.ok(assistantTexts(transcript).includes("STREAM_RESULT"), `Final streamed answer missing: ${JSON.stringify(transcript)}`)
 		serializedTranscript = JSON.stringify(transcript)
+	} else if (sharedCooldown) {
+		mode = "shared-cooldown-reload"
+		fallbackAnswered = false
+		continuationPromptSent = true
+		const cooldownFile = join(home, ".config", "opencode", "opencode-fallback-cooldowns.json")
+		const readCooldowns = async () => (JSON.parse(await readFile(cooldownFile, "utf8")) as { cooldowns: Record<string, { expiresAt: number; reason?: string }> }).cooldowns
+		const plain = (value: unknown) => JSON.stringify(value).replace(/\\"/g, '"')
+		const noticeIDs = (value: unknown) => [...plain(value).matchAll(/<(?:subagent|background-result)\b[^>]*\bsessionID="([^"]+)"/g)].map((match) => match[1]!)
+		// Intermediate attempt errors remain durable; the final outcome is the latest one.
+		const latestDeliveries = async (childID: string, state: "error" | "completed") => {
+			const deliveries = (await subagentDeliveries(childID)).filter((delivery) => delivery.state === state)
+			const latest = Math.max(0, ...deliveries.map((delivery) => delivery.created ?? 0))
+			return deliveries.filter((delivery) => (delivery.created ?? 0) === latest)
+		}
+		const preDispatchSwitches = async () => (await readFile(join(home, ".config", "opencode", "opencode-fallback.log"), "utf8"))
+			.split("\n").flatMap((line) => {
+				const marker = "V2 pre-dispatch model switch "
+				const at = line.indexOf(marker)
+				if (at < 0) return []
+				return [JSON.parse(line.slice(at + marker.length)) as { sessionID: string; from: string; to: string }]
+			})
+
+		await waitUntil("first child terminal answer", async () => assistantTexts(await messagesOf()).includes("FIRST_CHILD_FAILED") || undefined, 30000)
+		const firstTranscript = await messagesOf()
+		const firstChildID = noticeIDs(firstTranscript)[0]
+		assert.ok(firstChildID && firstChildID !== session.id, "First child session ID missing from the parent transcript")
+		// The first child exhausts primary -> backup -> backup2 and persists every cooldown.
+		const cooldownsAfterFirst = await readCooldowns()
+		assert.deepEqual(Object.keys(cooldownsAfterFirst).sort(), ["mock-backup/backup", "mock-backup/backup2", "mock/primary"], `Unexpected cooldown entries: ${JSON.stringify(cooldownsAfterFirst)}`)
+		for (const model of ["mock/primary", "mock-backup/backup", "mock-backup/backup2"]) {
+			assert.ok(cooldownsAfterFirst[model]?.expiresAt > Date.now(), `Missing live cooldown for ${model}: ${JSON.stringify(cooldownsAfterFirst)}`)
+		}
+		const firstDeliveries = await latestDeliveries(firstChildID, "error")
+		assert.equal(firstDeliveries.length, 1, `First child must deliver exactly one terminal error: ${JSON.stringify(firstDeliveries.map((delivery) => delivery.state))}`)
+		assert.equal(firstDeliveries[0]!.kind, "background-result", "First child must keep host-owned delivery")
+		const callsAfterFirst = calls.length
+
+		// Reload the plugin: cooldowns are re-read from disk, not kept in memory.
+		const reloadReport = await reloadPlugin()
+		const cooldownsAfterReload = await readCooldowns()
+		assert.deepEqual(cooldownsAfterReload, cooldownsAfterFirst, "Cooldowns must survive the plugin reload unchanged")
+
+		// Second consecutive child: it starts on the same cooled primary as the
+		// first child, but its per-agent chain contains a fresh verified
+		// candidate. The pre-dispatch guard must switch before the first call,
+		// so the cooled primary receives zero calls.
+		const secondResponse = await api(`/session/${session.id}/prompt`, {
+			method: "POST",
+			body: JSON.stringify({ text: secondaryTaskPrompt }),
+			signal: AbortSignal.timeout(60000),
+		})
+		if (!secondResponse.ok) throw new Error(`Second prompt failed (${secondResponse.status}): ${await secondResponse.text()}`)
+		await secondResponse.arrayBuffer()
+		await waitUntil("parent answer to the second child", async () => assistantTexts(await messagesOf()).includes("SECOND_CHILD_COMPLETED") || undefined, 30000)
+		// A duplicate delivery from a retry or reload would land after the first one.
+		await Bun.sleep(1000)
+
+		const secondCalls = calls.slice(callsAfterFirst).filter((model) => model !== "parent")
+		assert.ok(!secondCalls.includes("primary"), `Second child called the cooled primary: ${JSON.stringify(calls)}`)
+		assert.equal(secondCalls[0], "backup3", `Second child's first call must be the fresh candidate: ${JSON.stringify(calls)}`)
+		assert.deepEqual(secondCalls, ["backup3"], `Second child must switch before dispatch and call only the fresh candidate: ${JSON.stringify(calls)}`)
+		// The switch is the guard's: the first child's cooled primary -> the fresh candidate.
+		const switches = await preDispatchSwitches()
+		const secondSwitch = switches.filter((entry) => entry.from === "mock/primary" && entry.to === "mock-backup/backup3")
+		assert.equal(secondSwitch.length, 1, `Expected exactly one pre-dispatch switch from the cooled primary: ${JSON.stringify(switches)}`)
+
+		const transcriptAfterSecond = await messagesOf()
+		const secondChildID = [...new Set(noticeIDs(transcriptAfterSecond))].find((id) => id !== firstChildID)
+		assert.ok(secondChildID, "Second child session ID missing from the parent transcript")
+		const childResponse = await api(`/session/${secondChildID}`, { signal: AbortSignal.timeout(10000) })
+		assert.equal(childResponse.status, 200, await childResponse.clone().text())
+		const childBody = await childResponse.json() as any
+		assert.equal((childBody.data ?? childBody).parentID, session.id, "Second native child must retain its parentID")
+		const secondDeliveries = await latestDeliveries(secondChildID, "completed")
+		assert.equal(secondDeliveries.length, 1, `Second child must deliver exactly one terminal outcome: ${JSON.stringify(secondDeliveries.map((delivery) => delivery.state))}`)
+		assert.equal(secondDeliveries[0]!.kind, "background-result", "Second child must keep host-owned delivery")
+		const secondChildTranscript = await messagesFor(secondChildID)
+		assert.equal(userPromptOccurrences(secondChildTranscript, secondaryTaskPrompt), 1, "Second child must store the original task exactly once")
+		const freshRequest = requests.find((request) => request.model === "backup3")
+		assert.ok(freshRequest, `Fresh candidate was never requested: ${JSON.stringify(calls)}`)
+		const freshContext = JSON.stringify(freshRequest.body.messages)
+		assert.equal(freshContext.split(secondaryTaskPrompt).length - 1, 1, "Fresh candidate request must contain the original task exactly once")
+		assert.ok(!freshContext.includes(FALLBACK_CONTINUATION_PROMPT), "A pre-dispatch switch is not a failure and must not add a continuation prompt")
+		assert.deepEqual(await readCooldowns(), cooldownsAfterReload, "The pre-dispatch switch must not clear or add cooldowns")
+
+		// Third consecutive child on a fresh model: every candidate left in its chain is cooled.
+		const callsAfterSecond = calls.length
+		const thirdResponse = await api(`/session/${session.id}/prompt`, {
+			method: "POST",
+			body: JSON.stringify({ text: tertiaryTaskPrompt }),
+			signal: AbortSignal.timeout(60000),
+		})
+		if (!thirdResponse.ok) throw new Error(`Third prompt failed (${thirdResponse.status}): ${await thirdResponse.text()}`)
+		await thirdResponse.arrayBuffer()
+		await waitUntil("parent answer to the third child", async () => assistantTexts(await messagesOf()).includes("THIRD_CHILD_FAILED") || undefined, 30000)
+		// A duplicate delivery from a retry or reload would land after the first one.
+		await Bun.sleep(1000)
+
+		const thirdCalls = calls.slice(callsAfterSecond).filter((model) => model !== "parent")
+		assert.deepEqual(thirdCalls, ["primary2"], `Third child must not call cooled models: ${JSON.stringify(calls)}`)
+
+		const transcript = await messagesOf()
+		const thirdChildID = [...new Set(noticeIDs(transcript))].find((id) => id !== firstChildID && id !== secondChildID)
+		assert.ok(thirdChildID, "Third child session ID missing from the parent transcript")
+		const thirdChildResponse = await api(`/session/${thirdChildID}`, { signal: AbortSignal.timeout(10000) })
+		assert.equal(thirdChildResponse.status, 200, await thirdChildResponse.clone().text())
+		const thirdChildBody = await thirdChildResponse.json() as any
+		assert.equal((thirdChildBody.data ?? thirdChildBody).parentID, session.id, "Third native child must retain its parentID")
+		const thirdDeliveries = await latestDeliveries(thirdChildID, "error")
+		assert.equal(thirdDeliveries.length, 1, `Third child must deliver exactly one terminal error: ${JSON.stringify(thirdDeliveries.map((delivery) => delivery.state))}`)
+		assert.equal(thirdDeliveries[0]!.kind, "background-result", "Third child must keep host-owned delivery")
+
+		// The single terminal notice carries the cooldown wait computed from the persisted entries.
+		const parentRequests = requests.filter((request) => request.model === "parent")
+		const parentTexts = parentRequests.map((request) => plain(request.body.messages))
+		const enriched = parentTexts.filter((text) => text.includes("[Model cooldown active]"))
+		assert.ok(enriched.length > 0, "Parent never saw the cooldown terminal notice")
+		assert.ok(enriched.every((text) => text.split("[Model cooldown active]").length - 1 === 1), "Cooldown terminal notice duplicated in a parent request")
+		const nextAvailableAt = Math.min(cooldownsAfterReload["mock-backup/backup"]!.expiresAt, cooldownsAfterReload["mock-backup/backup2"]!.expiresAt)
+		const nextAvailableISO = new Date(nextAvailableAt).toISOString()
+		assert.ok(enriched.some((text) => text.includes(nextAvailableISO)), `Cooldown notice lacks the next availability ${nextAvailableISO}: ${enriched.at(-1)?.slice(-600)}`)
+		assert.ok(enriched.some((text) => text.includes("Next available model: mock-backup/backup")), "Cooldown notice lacks the next available model")
+		assert.ok(enriched.some((text) => text.includes("mock-backup/backup2")), "Cooldown notice lacks every blocked model")
+
+		const occurrences = (text: string, needle: string) => text.split(needle).length - 1
+		const userTaskOccurrences = (request: any, needle: string) => request.body.messages
+			.filter((message: any) => message.role === "user")
+			.map((message: any) => JSON.stringify(message.content ?? message.parts ?? message))
+			.join("\n").split(needle).length - 1
+		const historicalSubagentCalls = (request: any, needle: string) => (request.body.messages ?? [])
+			.flatMap((message: any) => Array.isArray(message.tool_calls) ? message.tool_calls : [])
+			.filter((call: any) => call?.function?.name === "subagent" && String(call?.function?.arguments ?? "").includes(needle)).length
+		for (const [label, needle] of [["first", taskPrompt], ["second", secondaryTaskPrompt], ["third", tertiaryTaskPrompt]] as const) {
+			assert.ok(parentRequests.some((request) => userTaskOccurrences(request, needle) === 1), `Parent request lost the ${label} task`)
+			assert.ok(parentRequests.every((request) => userTaskOccurrences(request, needle) <= 1), `Parent request duplicated the ${label} task`)
+			assert.ok(parentRequests.every((request) => historicalSubagentCalls(request, needle) <= 1), `Parent request duplicated the ${label} subagent call`)
+		}
+
+		const firstChildTranscript = await messagesFor(firstChildID)
+		assert.equal(userPromptOccurrences(firstChildTranscript, taskPrompt), 1, "First child must store the original task exactly once")
+		const thirdChildTranscript = await messagesFor(thirdChildID)
+		assert.equal(userPromptOccurrences(thirdChildTranscript, tertiaryTaskPrompt), 1, "Third child must store the original task exactly once")
+
+		serializedTranscript = JSON.stringify(transcript)
+		sharedCooldownReport = {
+			firstChild: firstChildID,
+			secondChild: secondChildID,
+			thirdChild: thirdChildID,
+			cooldownsAfterFirst: Object.keys(cooldownsAfterFirst).sort(),
+			cooldownsAfterReload: Object.keys(cooldownsAfterReload).sort(),
+			reload: reloadReport,
+			secondChildModelCalls: secondCalls,
+			thirdChildModelCalls: thirdCalls,
+			preDispatchSwitch: secondSwitch[0],
+			nextAvailableAt: nextAvailableISO,
+			terminalDeliveries: { first: firstDeliveries.length, second: secondDeliveries.length, third: thirdDeliveries.length },
+			enrichedParentRequests: enriched.length,
+			originalPromptCopies: {
+				first: occurrences(plain(firstChildTranscript), taskPrompt),
+				second: occurrences(plain(secondChildTranscript), secondaryTaskPrompt),
+				third: occurrences(plain(thirdChildTranscript), tertiaryTaskPrompt),
+			},
+		}
 	} else {
 		// wait() observes one execution. A failed execution can go idle before
 		// the plugin admits its next continuation; wait for the durable answer.
@@ -1190,6 +1442,7 @@ try {
 		continuationPromptSent,
 		...(compactionReport ? { compaction: compactionReport } : {}),
 		...(backgroundReport ? { background: backgroundReport } : {}),
+		...(sharedCooldownReport ? { sharedCooldown: sharedCooldownReport } : {}),
 		...(notifications ? { notifications: fallbackNotifications().map(({ kind, from, to }) => ({ kind, from, to })) } : {}),
 		...(tuiToast ? { tui: { attached: true, ...tuiToast } } : {}),
 	}, null, 2))

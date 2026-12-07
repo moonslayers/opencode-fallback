@@ -132,12 +132,47 @@ describe("shared notification payload", () => {
 		})
 	})
 
+	test("describes a cooldown notice with its wait details", () => {
+		expect(describeFallback({
+			from: "a/one",
+			to: "b/two",
+			kind: "primary",
+			nextAvailableAt: Date.UTC(2026, 0, 2, 3, 4, 5),
+			nextAvailableModel: "b/two",
+			blockedModels: ["b/two", "c/three"],
+		})).toEqual({
+			title: "Model cooldown",
+			message: "All fallback models cooling down until 2026-01-02T03:04:05.000Z. Next available model: b/two. Blocked: b/two, c/three.",
+		})
+	})
+
+	test("omits missing cooldown details from the description", () => {
+		expect(describeFallback({ from: "a/one", to: "b/two", kind: "primary", nextAvailableAt: 0 })).toEqual({
+			title: "Model cooldown",
+			message: "All fallback models cooling down until 1970-01-01T00:00:00.000Z.",
+		})
+	})
+
 	test("accepts only well-formed notification data", () => {
 		expect(isFallbackNotificationData(notification())).toBe(true)
 		expect(isFallbackNotificationData(notification({ kind: "other" }))).toBe(false)
 		expect(isFallbackNotificationData(notification({ sessionID: "" }))).toBe(false)
 		expect(isFallbackNotificationData(notification({ id: undefined }))).toBe(false)
 		expect(isFallbackNotificationData(null)).toBe(false)
+	})
+
+	test("validates optional cooldown fields", () => {
+		expect(isFallbackNotificationData(notification({
+			nextAvailableAt: 1,
+			nextAvailableModel: "a/b",
+			blockedModels: ["a/b"],
+		}))).toBe(true)
+		expect(isFallbackNotificationData(notification({ nextAvailableAt: Number.NaN }))).toBe(false)
+		expect(isFallbackNotificationData(notification({ nextAvailableAt: "soon" }))).toBe(false)
+		expect(isFallbackNotificationData(notification({ nextAvailableModel: "" }))).toBe(false)
+		expect(isFallbackNotificationData(notification({ nextAvailableModel: 7 }))).toBe(false)
+		expect(isFallbackNotificationData(notification({ blockedModels: "a/b" }))).toBe(false)
+		expect(isFallbackNotificationData(notification({ blockedModels: [1] }))).toBe(false)
 	})
 })
 
@@ -168,6 +203,56 @@ describe("opencode-fallback TUI plugin", () => {
 			expect(f.toasts.at(-1)?.title).toBe("Model fallback")
 			expect(f.toasts).toHaveLength(3)
 			expect(f.attention).toHaveLength(1)
+		} finally { dispose() }
+	})
+
+	test("renders cooldown details in the toast", async () => {
+		const f = fixture()
+		await plugin.setup(f.ctx)
+		await emit(f.subscriptions, notification({
+			nextAvailableAt: Date.UTC(2026, 0, 2, 3, 4, 5),
+			nextAvailableModel: "openai/b",
+			blockedModels: ["google/c", "openai/b"],
+		}), { directory: "/repo/a" })
+
+		expect(f.toasts).toEqual([{
+			title: "Model cooldown",
+			message: "All fallback models cooling down until 2026-01-02T03:04:05.000Z. Next available model: openai/b. Blocked: google/c, openai/b.",
+			variant: "warning",
+			sessionID: "ses_1",
+		}])
+	})
+
+	test("never restores a cooldown notice after session.execution.failed", async () => {
+		const f = fixture()
+		const dispose = plugin.setup(f.ctx) as () => void
+		try {
+			await emit(f.subscriptions, notification({
+				id: "evt_cooldown",
+				nextAvailableAt: Date.now() + 60_000,
+				nextAvailableModel: "openai/b",
+				blockedModels: ["openai/b"],
+			}), { directory: "/repo/a" }, 200)
+			for (const handler of f.failureHandlers) handler({ data: { sessionID: "ses_1" }, created: 100 })
+			f.ctx.ui.toast.show({ title: "Session failed", message: "native failure", variant: "error" })
+			await Bun.sleep(10)
+			expect(f.toasts.map((toast) => toast.title)).toEqual(["Model cooldown", "Session failed"])
+		} finally { dispose() }
+	})
+
+	test("a cooldown notice cancels an earlier fallback toast restoration", async () => {
+		const f = fixture()
+		const dispose = plugin.setup(f.ctx) as () => void
+		try {
+			await emit(f.subscriptions, notification(), { directory: "/repo/a" }, 200)
+			await emit(f.subscriptions, notification({
+				id: "evt_cooldown",
+				nextAvailableAt: Date.now() + 60_000,
+			}), { directory: "/repo/a" }, 210)
+			for (const handler of f.failureHandlers) handler({ data: { sessionID: "ses_1" }, created: 100 })
+			f.ctx.ui.toast.show({ title: "Session failed", message: "native failure", variant: "error" })
+			await Bun.sleep(10)
+			expect(f.toasts.map((toast) => toast.title)).toEqual(["Model fallback", "Model cooldown", "Session failed"])
 		} finally { dispose() }
 	})
 
