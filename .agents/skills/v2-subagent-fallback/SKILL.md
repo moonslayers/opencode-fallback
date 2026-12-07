@@ -7,14 +7,14 @@ description: Use when debugging or changing OpenCode V2 subagent fallback notice
 
 ## Mental model
 
-Normal subagents keep OpenCode's native child sessions and `parentID`. The plugin leaves execution native and rewrites intermediate `<background-result kind="subagent" state="error">` notices in the parent's model context while fallback is pending. Notice state belongs to a message and child request, not to the child forever: resuming a child must not resurrect old retry errors.
+All subagents retain OpenCode's native child sessions and `parentID`; the plugin never creates parentless children and never archives them. Execution stays native. While fallback is pending, the plugin only rewrites the intermediate `<background-result kind="subagent" state="error">` notice in the parent's model context. Final delivery is the host's single native `<background-result>`; the plugin sends no synthetic outcome to the parent.
 
-Background delivery has two owners. New plugin-owned children are parentless and archived, so the plugin sends one synthetic `<subagent>` outcome. Resuming a native parented child keeps host-owned `<background-result>` delivery; the plugin must not send a second outcome.
+Notice state belongs to a message and child request, not to the child forever: resuming a child must not resurrect old retry errors. Because the child keeps `parentID`, the host owns terminal delivery and the plugin's notice rewrite needs no ownership of the session.
 
 ## Entry points
 
 - `v2.ts`: session events, notice lifecycle, and context rewriting.
-- `v2-foreground-task.ts`: tool wrapping, delivery ownership, and archived child creation.
+- `v2-foreground-task.ts`: tool wrapping and native delivery ownership.
 - `v2-background-task.ts`: handoff, recovery, and final delivery.
 - `v2.integration.ts`: real-host assertions for foreground, background, resume, reload, and cancellation.
 

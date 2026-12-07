@@ -19,9 +19,9 @@ The native foreground scenarios verify that:
 
 A TTFT-interrupted primary emits a cancellation notice rather than a retryable error, so foreground assertions must not require a fallback-in-progress error notice for that path.
 
-## Owned background assertions
+## Native background assertions
 
-New plugin-owned background scenarios verify `parentID` absence, persisted `time.archived`, exclusion from `archived=false&parentID=null`, and exactly one plugin `<subagent>` delivery. Exhaustion and cancellation each deliver one final outcome.
+Background scenarios verify the child retains `parentID`, no plugin-owned child is created or archived, and exactly one native `<background-result>` delivery. Exhaustion and cancellation each deliver one final native outcome. No synthetic `<subagent>` is sent to the parent.
 
 ## Native resume assertions
 

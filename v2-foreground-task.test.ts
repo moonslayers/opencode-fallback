@@ -211,17 +211,7 @@ describe("v2 native foreground subagent fallback result delivery", () => {
 })
 
 describe("v2 background subagent delivery ownership", () => {
-	test("archives a new plugin-owned child and delivers one synthetic outcome", async () => {
-		const f = await setup({ permissionAssert: true, appVersion: "v2.4.4", fallbackResult: "recovered answer" })
-		const result = await f.execute({ agent: "build", description: "task", prompt: "work", background: true }) as any
-		expect(result.output.status).toBe("running")
-		await until(() => f.synthetic.length === 1, "synthetic outcome")
-		expect(f.sessionCalls).toContain("create")
-		expect(f.sessionCalls).toContain("update:child:true")
-		expect(f.sessionCalls).toContain("prompt:child")
-		expect(f.synthetic).toHaveLength(1)
-		expect(f.synthetic[0].text).toContain('state="completed"')
-	})
+
 
 	test("keeps native delivery when resuming a parented child in the background", async () => {
 		const f = await setup({ permissionAssert: true, childParentID: "parent", nativeBackgroundResult: true })
@@ -237,34 +227,9 @@ describe("v2 background subagent delivery ownership", () => {
 		expect(f.synthetic).toHaveLength(0)
 	})
 
-	test("keeps plugin delivery when resuming a parentless owned child", async () => {
-		const f = await setup({
-			permissionAssert: true,
-			fallbackResult: "recovered answer",
-			childArchived: true,
-			childMetadata: { "opencode-fallback.foreground-subagent": { foreground: true, parentID: "parent", depth: 1, agent: "build" } },
-		})
-		const result = await f.execute({ agent: "build", description: "task", prompt: "work", sessionID: "child", background: true }) as any
-		expect(result.output.status).toBe("running")
-		await until(() => f.synthetic.length === 1, "synthetic outcome")
-		expect(f.nativeInputs).toHaveLength(0)
-		expect(f.sessionCalls).not.toContain("create")
-		expect(f.sessionCalls).toContain("prompt:child")
-		expect(f.synthetic).toHaveLength(1)
-	})
 
-	test("re-archives a parentless owned child before resuming it", async () => {
-		const f = await setup({
-			permissionAssert: true,
-			fallbackResult: "recovered answer",
-			childMetadata: { "opencode-fallback.foreground-subagent": { foreground: true, parentID: "parent", depth: 1, agent: "build" } },
-		})
-		const result = await f.execute({ agent: "build", description: "task", prompt: "work", sessionID: "child", background: true }) as any
-		expect(result.output.status).toBe("running")
-		await until(() => f.synthetic.length === 1, "synthetic outcome")
-		expect(f.sessionCalls).toContain("update:child:true")
-		expect(f.sessionCalls).toContain("prompt:child")
-	})
+
+
 
 	test("uses native background behavior on hosts without archived session support", async () => {
 		const f = await setup({ permissionAssert: true, appVersion: "2.0.27", nativeBackgroundResult: true })
@@ -277,10 +242,5 @@ describe("v2 background subagent delivery ownership", () => {
 		expect(f.synthetic).toHaveLength(0)
 	})
 
-	test("removes a new child if the host silently refuses to archive it", async () => {
-		const f = await setup({ permissionAssert: true, archiveUnsupported: true, fallbackResult: "recovered answer" })
-		await expect(f.execute({ agent: "build", description: "task", prompt: "work", background: true })).rejects.toThrow("did not archive")
-		expect(f.sessionCalls).toContain("remove:child")
-		expect(f.sessionCalls).not.toContain("prompt:child")
-	})
+
 })

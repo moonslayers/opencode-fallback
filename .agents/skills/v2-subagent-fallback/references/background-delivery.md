@@ -4,10 +4,9 @@
 
 | Call shape | Execution owner | Final delivery |
 |---|---|---|
-| New `background: true` call on a supported host | Plugin-owned parentless child | One synthetic `<subagent>` |
-| Resume a plugin-owned parentless child | Plugin-owned child | One synthetic `<subagent>` |
+| Any `background: true` call | OpenCode native subagent job (child keeps `parentID`) | One native `<background-result>` |
 | Resume a native child with `parentID` | OpenCode native subagent job | One native `<background-result>` |
-| Host without archived-session support | OpenCode native subagent job | Native delivery |
+| Host without native background support | OpenCode native subagent job | Native delivery |
 
 `shouldUseNativeBackground` uses the existing child's `parentID` as the ownership signal. A native child is not reparented or archived to force plugin delivery, because archiving does not suppress the host's background-result report.
 

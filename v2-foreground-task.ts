@@ -4,7 +4,6 @@ import { readSubagentDepth } from "./config-reader"
 import { logError } from "./logger"
 import {
 	createBackgroundLease,
-	readV2ForegroundSubagentError,
 	readV2ForegroundSubagentOutput,
 	startBackgroundSubagent,
 	type NativeTool,
@@ -14,7 +13,6 @@ import {
 
 export { readV2ForegroundSubagentOutput } from "./v2-background-task"
 
-const FOREGROUND_METADATA = "opencode-fallback.foreground-subagent"
 
 type ModelRef = { providerID: string; id: string; variant?: string }
 type SubagentInput = {
@@ -131,8 +129,6 @@ async function parentDepth(ctx: Plugin.Context, sessionID: string): Promise<numb
 	for (;;) {
 		if (seen.has(current.id)) throw new Error("Session parent chain contains a cycle")
 		seen.add(current.id)
-		const owned = foregroundMetadata(current.metadata?.[FOREGROUND_METADATA])
-		if (owned) return owned.depth
 		if (!current.parentID) return 0
 		current = await ctx.session.get({ sessionID: current.parentID })
 	}
@@ -167,88 +163,6 @@ async function resolveInitialModel(ctx: Plugin.Context, input: SubagentInput, ag
 	return model
 }
 
-async function prepareOwnedSubagent(
-	ctx: Plugin.Context,
-	assert: PermissionAssert,
-	input: SubagentInput,
-	context: NativeToolContext,
-): Promise<{ child: Awaited<ReturnType<Plugin.Context["session"]["get"]>>; text: string }> {
-	if (typeof input.agent !== "string" || !input.agent.trim()) throw new Error("Unknown subagent")
-	if (typeof input.description !== "string" || !input.description.trim()) throw new Error("Subagent description is required")
-	if (typeof input.prompt !== "string" || !input.prompt.trim()) throw new Error("Subagent prompt is required")
-	context.signal.throwIfAborted()
-	await assertPermission(input, context, assert)
-
-	const [{ data: agent }, parent] = await Promise.all([
-		ctx.agent.get({ agentID: input.agent, location: { directory: ctx.location.directory } }),
-		ctx.session.get({ sessionID: context.sessionID }),
-	])
-	if (!agent) throw new Error(`Unknown agent: ${input.agent}`)
-	if (agent.mode === "primary") throw new Error(`Agent ${input.agent} cannot run as a subagent`)
-	const depth = await parentDepth(ctx, context.sessionID)
-	const maxDepth = readSubagentDepth(ctx.location.directory)
-	if (depth >= maxDepth) {
-		throw new Error(`Subagent depth limit reached (${maxDepth}). Increase "experimental.subagent_depth" to allow nested subagents.`)
-	}
-
-	let child: Awaited<ReturnType<Plugin.Context["session"]["get"]>>
-	const resumed = Boolean(input.sessionID)
-	if (input.sessionID) {
-		child = await ctx.session.get({ sessionID: input.sessionID })
-		const owned = foregroundMetadata(child.metadata?.[FOREGROUND_METADATA])
-		if (child.parentID !== context.sessionID && owned?.parentID !== context.sessionID) {
-			throw new Error(`Session ${child.id} is not a child of the current session`)
-		}
-		if (!child.parentID && !child.time?.archived) await archiveOwnedChild(ctx, child.id)
-	} else {
-		const model = await resolveInitialModel(ctx, input, agent.model, parent.model)
-		// Native children inherit parent metadata; preserve that contract while
-		// recording the logical link that the host cannot represent without parentID.
-		const metadata = {
-			...(parent.metadata ?? {}),
-			[FOREGROUND_METADATA]: { foreground: true, parentID: context.sessionID, depth: depth + 1, agent: input.agent } satisfies ForegroundMetadata,
-		}
-		child = await ctx.session.create({
-			title: input.description,
-			agent: input.agent,
-			model,
-			location: { directory: ctx.location.directory },
-			metadata,
-			...(parent.permissions ? { permissions: parent.permissions } : {}),
-		})
-		await archiveOwnedChild(ctx, child.id)
-	}
-
-	const agentChanged = child.agent !== input.agent
-	if (agentChanged) await ctx.session.switchAgent({ sessionID: child.id, agent: input.agent })
-	const model = input.model
-		? await resolveInitialModel(ctx, input, agent.model, child.model)
-		: agentChanged ? agent.model : undefined
-	if (model && (!child.model || !sameModel(model, child.model))) await ctx.session.switchModel({ sessionID: child.id, model })
-	context.signal.throwIfAborted()
-	return { child, text: resumed ? input.prompt : `You are a subagent spawned by another session.\n${input.prompt}` }
-}
-
-async function waitForOwnedSubagent(
-	ctx: Plugin.Context,
-	coordination: V2ForegroundTaskFallback,
-	sessionID: string,
-	signal: AbortSignal,
-	startedAt: number,
-): Promise<string> {
-	let output = await coordination.waitForFallback(sessionID, signal, startedAt)
-	if (signal.aborted) throw new DOMException("Subagent cancelled", "AbortError")
-	if (!output?.trim()) {
-		const info = await ctx.session.get({ sessionID })
-		if (info.outcome === "interrupted") throw new DOMException("Subagent cancelled", "AbortError")
-		if (info.outcome === "failed") throw new Error(await readV2ForegroundSubagentError(ctx, sessionID) ?? "Subagent failed")
-		if (info.outcome === "succeeded") output = await readV2ForegroundSubagentOutput(ctx, sessionID)
-	}
-	if (signal.aborted) throw new DOMException("Subagent cancelled", "AbortError")
-	if (!output?.trim()) throw new Error("Subagent completed without output")
-	return output
-}
-
 function completedResult(sessionID: string, output: string): NativeToolResult {
 	return {
 		output: { sessionID, status: "completed", output },
@@ -261,25 +175,6 @@ function interruptChild(ctx: Plugin.Context, sessionID: string) {
 	void ctx.session.interrupt({ sessionID, resume: false }).catch((error) => {
 		logError("V2 owned subagent interrupt failed", { sessionID, error: String(error) })
 	})
-}
-
-async function runOwnedBackgroundSubagent(
-	ctx: Plugin.Context,
-	coordination: V2ForegroundTaskFallback,
-	assert: PermissionAssert,
-	input: SubagentInput,
-	context: NativeToolContext,
-): Promise<unknown> {
-	const ownedNative: NativeTool = {
-		async execute(_input, nativeContext) {
-			const { child, text } = await prepareOwnedSubagent(ctx, assert, input, nativeContext)
-			await nativeContext.progress({ sessionID: child.id, status: "running" })
-			const startedAt = Date.now()
-			await ctx.session.prompt({ sessionID: child.id, text, resume: true })
-			return completedResult(child.id, await waitForOwnedSubagent(ctx, coordination, child.id, nativeContext.signal, startedAt))
-		},
-	}
-	return startBackgroundSubagent(ctx, coordination, ownedNative, input, context)
 }
 
 /** Legacy path for hosts that still expose a blocking native subagent tool. */
@@ -337,7 +232,7 @@ export async function installV2ForegroundTaskFallback(
 	let disposed = false
 	const releaseLease = createBackgroundLease(ctx, coordination)
 	const assert = (ctx.permission as unknown as { assert?: PermissionAssert } | undefined)?.assert
-	const ownsBackground = typeof assert === "function" && supportsArchivedSessions(ctx.app?.version)
+	const ownsBackground = false
 	const registration = await ctx.tool.transform((editor) => {
 		const nativeSubagent = editor.list().find((tool) => tool.name === "subagent" || tool.id === "subagent")
 		if (!nativeSubagent) return
@@ -373,9 +268,6 @@ export async function installV2ForegroundTaskFallback(
 			native.execute = async (input, context) => {
 				const args = input as SubagentInput
 				if (args?.background === true) {
-					if (ownsBackground && !(await shouldUseNativeBackground(ctx, args))) {
-						return runOwnedBackgroundSubagent(ctx, coordination, assert!, args, context)
-					}
 					return startBackgroundSubagent(ctx, coordination, { execute }, input, context)
 				}
 				return runNativeForegroundSubagent(ctx, coordination, { execute }, input, context)

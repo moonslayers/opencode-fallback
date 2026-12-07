@@ -188,9 +188,13 @@ export async function startBackgroundSubagent(
 	const child = handoff.sessionID
 	const description = stringField(input, "description")
 	const agent = stringField(input, "agent") ?? null
-	// One notification per background call: resuming the same child notifies again.
-	const notificationID = `msg_${crypto.randomUUID().replace(/-/g, "")}`
-	void deliverOutcome(manager, { parentID: context.sessionID, nativeRun, child, detached, description, agent, notificationID, origin })
+	let nativeChild = false
+	try { nativeChild = Boolean((await ctx.session.get({ sessionID: child })).parentID) } catch {}
+	// Native parented children keep host-owned background-result delivery.
+	if (!nativeChild) {
+		const notificationID = `msg_${crypto.randomUUID().replace(/-/g, "")}`
+		void deliverOutcome(manager, { parentID: context.sessionID, nativeRun, child, detached, description, agent, notificationID, origin })
+	}
 
 	const attrs = `sessionID="${child}" state="running" description="${escapeXMLAttribute(description ?? "")}"`
 	return {

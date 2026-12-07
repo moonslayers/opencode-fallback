@@ -111,6 +111,7 @@ let hostStderr: Promise<string> | undefined
 let notificationStream: AbortController | undefined
 let tui: ReturnType<typeof Bun.spawn> | undefined
 let tuiOutput = ""
+let tuiStderr = ""
 // Holds the background child's backup response open until the test has inspected the parent.
 let releaseBackup!: () => void
 const backupGate = new Promise<void>((resolve) => { releaseBackup = resolve })
@@ -635,7 +636,7 @@ try {
 	if (tuiMode) {
 		// Real terminal UI attached to the same isolated server. `script` gives the
 		// TUI a pseudo-TTY; stdin is ignored so the TUI stays alive until we kill it.
-		tui = Bun.spawn(["/usr/bin/script", "-q", "/dev/null", hostBinary, "--server", baseUrl, "--session", session.id, project], {
+		tui = Bun.spawn(["/usr/bin/script", "-q", "-e", "/dev/null", "--", hostBinary, "--server", baseUrl, "--session", session.id, project], {
 			cwd: project,
 			env: { ...hostEnv, TERM: "xterm-256color", COLUMNS: "140", LINES: "40" },
 			stdin: "ignore",
@@ -650,6 +651,19 @@ try {
 					const { value, done } = await tuiReader.read()
 					if (done) return
 					tuiOutput += tuiDecoder.decode(value, { stream: true })
+				}
+			} catch {
+				// Killed during teardown.
+			}
+		})()
+		const tuiErrReader = (tui.stderr as ReadableStream<Uint8Array>).getReader()
+		const tuiErrDecoder = new TextDecoder()
+		void (async () => {
+			try {
+				for (;;) {
+					const { value, done } = await tuiErrReader.read()
+					if (done) return
+					tuiStderr += tuiErrDecoder.decode(value, { stream: true })
 				}
 			} catch {
 				// Killed during teardown.
@@ -1172,6 +1186,7 @@ try {
 			}))
 			console.error(`v2 integration diagnostics: mode=${compaction ? "compaction" : hangingPrimary ? "hung-primary-ttft" : "primary-429"}; calls=${JSON.stringify(calls)}; aborted=${JSON.stringify(abortedModels)}; requests=${JSON.stringify(requestSummary)}`)
 			if (tui) console.error(`TUI output tail:\n${plainTerminal(tuiOutput).slice(-1500)}`)
+			if (tuiStderr) console.error(`TUI stderr tail:\n${tuiStderr.slice(-1500)}`)
 			console.error((await hostStderr) ?? "")
 			console.error((await hostStdout) ?? "")
 			console.error(await readFile(join(root, "home/.config/opencode/opencode-fallback.log"), "utf8").catch(() => "No plugin diagnostics"))
