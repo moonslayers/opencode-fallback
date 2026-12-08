@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
-import { mkdir, mkdtemp, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { Plugin } from "@opencode/plugin"
@@ -127,9 +127,17 @@ async function fixture(
 	agents: ReturnType<AgentEditor["list"]> = [],
 	modelList: () => unknown = () => ({ data: KNOWN_MODELS.map((ref) => modelInfo(ref)) }),
 	cooldownHome?: string,
+	pluginConfig?: Record<string, unknown>,
 ): Promise<Fixture> {
 	const directory = await mkdtemp(join(tmpdir(), "opencode-v2-test-"))
 	files.push(directory)
+	if (pluginConfig) {
+		await mkdir(join(directory, ".opencode"), { recursive: true })
+		await writeFile(
+			join(directory, ".opencode", "opencode-fallback.json"),
+			JSON.stringify(pluginConfig),
+		)
+	}
 	// The global cooldown store resolves HOME at call time. Isolate it per
 	// fixture so quota failures from one test cannot steer another test's chain.
 	const home = cooldownHome ?? directory
@@ -1673,6 +1681,62 @@ describe("setupV2 global cooldown integration", () => {
 		expect(entries["provider/primary"]).toBeDefined()
 		expect(entries["provider/primary"].expiresAt).toBeGreaterThan(Date.now())
 		expect(entries["provider/primary"].reason).toContain("429")
+	})
+
+	test("rate_limit_cooldown_seconds overrides the generic quota cooldown", async () => {
+		const home = await sharedHome()
+		const f = await fixture({ fallback_models: ["backup/b"], rate_limit_cooldown_seconds: 120, timeout_seconds: 0 }, [], undefined, home)
+		await invokeContext(f)
+		failure(f)
+		await until(() => f.prompts.length === 1, "fallback admission")
+		const entry = readCooldowns(home)["provider/primary"]
+		expect(entry.expiresAt).toBeGreaterThan(Date.now() + 118_000)
+		expect(entry.expiresAt).toBeLessThan(Date.now() + 122_000)
+	})
+
+	test("an invalid rate_limit_cooldown_seconds falls back to the one-hour default", async () => {
+		const home = await sharedHome()
+		const f = await fixture({ fallback_models: ["backup/b"], rate_limit_cooldown_seconds: -5, timeout_seconds: 0 }, [], undefined, home)
+		await invokeContext(f)
+		failure(f)
+		await until(() => f.prompts.length === 1, "fallback admission")
+		const entry = readCooldowns(home)["provider/primary"]
+		expect(entry.expiresAt).toBeGreaterThan(Date.now() + RATE_LIMIT_COOLDOWN_MS - 2_000)
+		expect(entry.expiresAt).toBeLessThan(Date.now() + RATE_LIMIT_COOLDOWN_MS + 2_000)
+	})
+
+	test("standalone config supplies rate_limit_cooldown_seconds", async () => {
+		const home = await sharedHome()
+		const f = await fixture(
+			{ fallback_models: ["backup/b"], timeout_seconds: 0 },
+			[],
+			undefined,
+			home,
+			{ rate_limit_cooldown_seconds: 300 },
+		)
+		await invokeContext(f)
+		failure(f)
+		await until(() => f.prompts.length === 1, "fallback admission")
+		const entry = readCooldowns(home)["provider/primary"]
+		expect(entry.expiresAt).toBeGreaterThan(Date.now() + 298_000)
+		expect(entry.expiresAt).toBeLessThan(Date.now() + 302_000)
+	})
+
+	test("plugin options override standalone rate_limit_cooldown_seconds", async () => {
+		const home = await sharedHome()
+		const f = await fixture(
+			{ fallback_models: ["backup/b"], rate_limit_cooldown_seconds: 120, timeout_seconds: 0 },
+			[],
+			undefined,
+			home,
+			{ rate_limit_cooldown_seconds: 300 },
+		)
+		await invokeContext(f)
+		failure(f)
+		await until(() => f.prompts.length === 1, "fallback admission")
+		const entry = readCooldowns(home)["provider/primary"]
+		expect(entry.expiresAt).toBeGreaterThan(Date.now() + 118_000)
+		expect(entry.expiresAt).toBeLessThan(Date.now() + 122_000)
 	})
 
 	test("a fresh session skips a globally cooled model with an empty fallback state", async () => {

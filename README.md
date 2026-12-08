@@ -2,6 +2,56 @@
 
 Automatic model fallback plugin for [OpenCode](https://github.com/sst/opencode). When a model API call fails, the plugin transparently switches to the next model in a configured fallback chain and replays the request — no manual intervention required.
 
+> **Fork notice:** this is a maintained fork of
+> [`youngbinkim0/opencode-fallback`](https://github.com/youngbinkim0/opencode-fallback)
+> (upstream `0.3.1`), maintained here as
+> [`moonslayers/opencode-fallback`](https://github.com/moonslayers/opencode-fallback)
+> (currently `0.5.0`). It is a drop-in replacement under the same
+> `opencode-runtime-fallback` package name. The section below lists what
+> this fork adds or changes relative to upstream.
+>
+> **Nota del fork (ES):** este es un fork mantenido de
+> [`youngbinkim0/opencode-fallback`](https://github.com/youngbinkim0/opencode-fallback)
+> (upstream `0.3.1`), mantenido aquí como
+> [`moonslayers/opencode-fallback`](https://github.com/moonslayers/opencode-fallback)
+> (actualmente `0.5.0`). Es un reemplazo directo con el mismo nombre de
+> paquete `opencode-runtime-fallback`. La sección siguiente detalla lo que
+> este fork añade o cambia respecto al original.
+
+## Fork differences vs upstream / Diferencias respecto al upstream
+
+- **Integrated pending upstream fixes (PRs [#14](https://github.com/youngbinkim0/opencode-fallback/pull/14), [#15](https://github.com/youngbinkim0/opencode-fallback/pull/15), [#16](https://github.com/youngbinkim0/opencode-fallback/pull/16)):**
+  request snapshots keep message objects/attachment instances intact,
+  compaction fallback is opt-in via `compaction_fallback: false` by default,
+  and compaction children are created without a parent link so they don't wake
+  the parent session.
+- **V2 persistent global quota cooldowns (fork-only, new in `0.5.0`):**
+  quota/rate-limit failures (429 / quota text) are stored in
+  `~/.config/opencode/opencode-fallback-cooldowns.json`, shared across agents,
+  sessions, instances, and projects. Duration resolves from provider reset
+  headers → explicit duration in the error → 5h for five-hour-window quota →
+  generic (default 1h, configurable via `rate_limit_cooldown_seconds`). See
+  `cooldown-store.ts` / `quota-policy.ts` and
+  “V2 global quota cooldowns” below. Upstream only has session-local cooldown.
+- **Native subagent fallback lifecycle (V2 rewritten):**
+  normal and background calls keep OpenCode's native child sessions and
+  `parentID` — no parentless children, nothing archived, no synthetic
+  delivery. Intermediate host errors are rewritten as fallback-in-progress
+  notices and stale duplicates after recovery are omitted; the real error
+  passes through only when the chain is exhausted. Background outcome is the
+  host's single native `<background-result>` (`--background-exhausted` /
+  `--native-cancel` terminals, 30s observation across reloads). Setting
+  `foreground_task_fallback: false` keeps raw native notices. See “V2 behavior”.
+- **Compaction hardening:** snapshot isolation, hung-attempt interruption,
+  model-specific compaction options/output limits, `compaction`-specific chain
+  precedence, and no continuation prompt or model/agent switch for compaction.
+- **Wider validation and tooling:** validated against OpenCode
+  **v2.0.27, v2.0.28, and v2.4.4** (upstream documents only v2.0.27/28), plus
+  new `--foreground-cascade`, `--native-exhausted`, `--background-resume`,
+  and `--shared-cooldown` integration scenarios, `AGENTS.md`, and
+  `.agents/skills/` (`v2-compaction-fallback`, `v2-model-cooldowns`,
+  `v2-subagent-fallback`).
+
 ## Features
 
 - **Automatic fallback** — detects rate limits, quota errors, model-not-found, and other retryable failures and switches models immediately
@@ -193,11 +243,25 @@ this order:
 2. An explicit duration in the error text or response body (for example
    "try again in 20 minutes").
 3. Five hours when the error identifies a quota tied to a five-hour window.
-4. One hour for a generic rate limit or quota error with no reset signal.
+4. `rate_limit_cooldown_seconds` (default 3600 seconds, one hour) for a
+   generic rate limit or quota error with no reset signal.
 
 `cooldown_seconds` still controls the session-local cooldown used for
 ordinary failures; when a session cooldown and a global one both apply, the
-later expiry wins.
+later expiry wins. `rate_limit_cooldown_seconds` only changes the generic
+global duration in step 4: it never overrides a reset signal, an explicit
+duration, or the five-hour quota, and the five-hour quota itself is not
+configurable. Set it in the plugin's inline `options` or in the standalone
+config file; inline options override file settings. V1 ignores it.
+
+```json
+{
+  "plugins": [{
+    "package": "opencode-runtime-fallback",
+    "options": { "rate_limit_cooldown_seconds": 3600 }
+  }]
+}
+```
 
 If every verified fallback candidate is cooling down, V2 owns the exhaustion
 and stops the host's native retry for that turn instead of starting another
@@ -319,6 +383,13 @@ All fields are optional — omit any you want to keep at the default.
   // shared across projects (see "V2 global quota cooldowns").
   // Default: 60
   "cooldown_seconds": 60,
+
+  // V2 only: how long (seconds) a model stays in the persistent global
+  // cooldown after a generic rate-limit/quota error with no reset signal.
+  // Does not replace cooldown_seconds. Retry-After/reset headers, an explicit
+  // duration in the error, and an identified five-hour quota keep priority.
+  // Default: 3600 (1 hour)
+  "rate_limit_cooldown_seconds": 3600,
 
   // Time-to-first-token timeout in seconds. If the model produces no output
   // within this window it is aborted and the next fallback is tried.

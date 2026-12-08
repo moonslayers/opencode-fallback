@@ -17,9 +17,13 @@ A 503 with `Retry-After`, an auth error, or a generic message never cools down, 
 1. Provider reset signal, from headers collected off the error, its `response`, `data`, nested `error`/`cause`, and the correlated header source: `retry-after`/`x-retry-after`, then `retry-after-ms`/`x-retry-after-ms`, then reset headers (`anthropic-ratelimit-*-reset`, `x-ratelimit-reset*`, `x-rate-limit-reset*`, `x-quota-reset*`).
 2. Explicit duration in error text or response body (`try again in 20 minutes`, `retry_after: 90`).
 3. Five hours when the text names a 5-hour quota window.
-4. One hour for any other quota/rate-limit failure.
+4. `rate_limit_cooldown_seconds` (default 3600 s, one hour) for any other quota/rate-limit failure.
 
 Numeric reset values are epoch ms at ≥1e12, epoch seconds at ≥1e9, otherwise seconds from now. Durations and HTTP dates are also accepted.
+
+## Generic cooldown configuration
+
+`rate_limit_cooldown_seconds` only replaces the final fallback in the priority list. It does not replace `cooldown_seconds`, which still governs the session-local cooldown for ordinary failures; when a session cooldown and a global one both apply, the later expiry wins. Steps 1–3 keep priority, and the five-hour quota is not configurable. Inline plugin options override the standalone config file, and V1 ignores the option.
 
 ## Explicit-duration scoring
 

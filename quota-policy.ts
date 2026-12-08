@@ -16,6 +16,9 @@ export interface QuotaCooldownOptions {
 	headers?: QuotaHeaderSource
 	/** Clock override so the policy stays deterministic in tests. */
 	now?: number
+	/** Generic rate-limit/quota cooldown in milliseconds. Non-finite or
+	 *  non-positive values fall back to the built-in one-hour default. */
+	rateLimitCooldownMs?: number
 }
 
 const RETRY_AFTER_HEADERS = ["retry-after", "x-retry-after"] as const
@@ -84,6 +87,18 @@ function getObjectRecord(value: unknown): Record<string, unknown> | undefined {
 
 function positiveMs(value: number): number | undefined {
 	return Number.isFinite(value) && value > 0 ? Math.round(value) : undefined
+}
+
+/**
+ * Normalize the configured generic rate-limit cooldown, in seconds, to
+ * milliseconds. Only finite positive numbers are accepted; anything else
+ * (unset, zero, negative, NaN, Infinity, non-numeric) keeps the default.
+ */
+export function resolveRateLimitCooldownMs(seconds: unknown): number {
+	if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) {
+		return RATE_LIMIT_COOLDOWN_MS
+	}
+	return Math.round(seconds * 1_000)
 }
 
 function safeJson(value: unknown): string {
@@ -339,14 +354,17 @@ function bestExplicitDuration(text: string): number | undefined {
  * rate-limit failure.
  *
  * Priority: Retry-After/reset headers, explicit duration in the error text or
- * response body, a 5-hour quota window, then a generic 1-hour rate-limit
- * cooldown. Errors unrelated to quota/rate limits return `undefined`.
+ * response body, a 5-hour quota window, then the generic rate-limit cooldown
+ * (configurable through `rateLimitCooldownMs`, one hour by default). Errors
+ * unrelated to quota/rate limits return `undefined`.
  */
 export function resolveQuotaCooldownMs(
 	error: unknown,
 	options: QuotaCooldownOptions = {}
 ): number | undefined {
 	const now = options.now ?? Date.now()
+	const genericCooldownMs =
+		positiveMs(options.rateLimitCooldownMs ?? RATE_LIMIT_COOLDOWN_MS) ?? RATE_LIMIT_COOLDOWN_MS
 	const text = collectErrorText(error)
 	if (!isQuotaOrRateLimitError(error, text)) return undefined
 
@@ -363,5 +381,5 @@ export function resolveQuotaCooldownMs(
 
 	if (FIVE_HOUR_QUOTA_PATTERN.test(text)) return FIVE_HOUR_QUOTA_COOLDOWN_MS
 
-	return RATE_LIMIT_COOLDOWN_MS
+	return genericCooldownMs
 }

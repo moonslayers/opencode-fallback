@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { resolveQuotaCooldownMs } from "./quota-policy"
+import { resolveQuotaCooldownMs, resolveRateLimitCooldownMs } from "./quota-policy"
 import { FIVE_HOUR_QUOTA_COOLDOWN_MS, RATE_LIMIT_COOLDOWN_MS } from "./constants"
 
 const NOW = Date.parse("2026-01-01T00:00:00Z")
@@ -198,6 +198,70 @@ describe("resolveQuotaCooldownMs", () => {
 
 		test("#then returns no cooldown for a generic error", () => {
 			expect(resolveQuotaCooldownMs({ message: "Something went wrong" })).toBeUndefined()
+		})
+	})
+})
+
+describe("configurable generic rate-limit cooldown", () => {
+	describe("#given the raw seconds setting", () => {
+		test("#then uses the 3600-second default when unset", () => {
+			expect(resolveRateLimitCooldownMs(undefined)).toBe(3_600_000)
+			expect(resolveRateLimitCooldownMs(undefined)).toBe(RATE_LIMIT_COOLDOWN_MS)
+		})
+
+		test("#then accepts a finite positive override", () => {
+			expect(resolveRateLimitCooldownMs(120)).toBe(120_000)
+			expect(resolveRateLimitCooldownMs(0.5)).toBe(500)
+		})
+
+		test("#then falls back to the default for invalid values", () => {
+			const invalid = [0, -1, Number.NaN, Number.POSITIVE_INFINITY, "60", null, {}]
+			for (const value of invalid) {
+				expect(resolveRateLimitCooldownMs(value)).toBe(RATE_LIMIT_COOLDOWN_MS)
+			}
+		})
+	})
+
+	describe("#given a configured generic cooldown", () => {
+		test("#then the generic default uses the configured value", () => {
+			expect(resolveQuotaCooldownMs(rateLimited, { rateLimitCooldownMs: 120_000 })).toBe(120_000)
+		})
+
+		test("#then an invalid configured value falls back to the default", () => {
+			expect(resolveQuotaCooldownMs(rateLimited, { rateLimitCooldownMs: -1 })).toBe(
+				RATE_LIMIT_COOLDOWN_MS
+			)
+			expect(resolveQuotaCooldownMs(rateLimited, { rateLimitCooldownMs: Number.NaN })).toBe(
+				RATE_LIMIT_COOLDOWN_MS
+			)
+		})
+
+		test("#then Retry-After keeps priority", () => {
+			expect(
+				resolveQuotaCooldownMs(rateLimited, {
+					headers: { "retry-after": "30" },
+					rateLimitCooldownMs: 120_000,
+					now: NOW,
+				})
+			).toBe(30_000)
+		})
+
+		test("#then an explicit duration keeps priority", () => {
+			expect(
+				resolveQuotaCooldownMs(
+					{ statusCode: 429, message: "Rate limit exceeded; retry in 20 seconds" },
+					{ rateLimitCooldownMs: 120_000 }
+				)
+			).toBe(20_000)
+		})
+
+		test("#then an identified 5-hour quota keeps priority", () => {
+			expect(
+				resolveQuotaCooldownMs(
+					{ statusCode: 429, message: "Claude five_hour_limit reached" },
+					{ rateLimitCooldownMs: 120_000 }
+				)
+			).toBe(FIVE_HOUR_QUOTA_COOLDOWN_MS)
 		})
 	})
 })

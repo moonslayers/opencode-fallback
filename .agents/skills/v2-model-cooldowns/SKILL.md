@@ -20,8 +20,9 @@ Two layers answer different questions. Per-session `FallbackState` (`fallback-st
 
 ## Policy and current behavior
 
-Duration priority: provider reset signal > explicit duration > identified 5-hour quota > generic 1-hour rate limit.
+Duration priority: provider reset signal > explicit duration > identified 5-hour quota > generic rate limit (`rate_limit_cooldown_seconds`, default 3600 s).
 
+- `rate_limit_cooldown_seconds` only sets the generic duration; it does not replace session-local `cooldown_seconds`, and the 5-hour quota stays fixed.
 - Cooled initial model with a fresh candidate: switch before the first call, without recording a cooldown or consuming an attempt.
 - Every verified candidate cooled: the current model gets one attempt; on failure native retry is suppressed and one terminal notice reports the wait.
 

@@ -14,7 +14,7 @@ import {
 	recordCooldown,
 	type CooldownSnapshot,
 } from "./cooldown-store"
-import { resolveQuotaCooldownMs, type QuotaHeaderSource } from "./quota-policy"
+import { resolveQuotaCooldownMs, resolveRateLimitCooldownMs, type QuotaHeaderSource } from "./quota-policy"
 import { getErrorMessage, isRetryableError, isProviderWideRateLimitError } from "./error-classifier"
 import { FALLBACK_CONTINUATION_PROMPT } from "./continuation-prompt"
 import { logInfo, logError } from "./logger"
@@ -33,6 +33,10 @@ export const V2_RUNTIME = Object.freeze({
 /** Explicit plugin options override legacy fallback settings in OpenCode's agents. */
 export interface V2FallbackConfig extends FallbackPluginConfig {
 	agents?: Record<string, { fallback_models?: string | string[] }>
+	/** Global cooldown in seconds for a generic rate-limit/quota failure with
+	 *  no provider reset signal, explicit duration, or 5-hour quota match.
+	 *  Invalid values fall back to 3600. */
+	rate_limit_cooldown_seconds?: number
 }
 
 type ModelRef = Parameters<Plugin.Context["session"]["switchModel"]>[0]["model"]
@@ -167,6 +171,9 @@ export async function setupV2(ctx: Plugin.Context) {
 	const options = ctx.options as V2FallbackConfig
 	const config = { ...DEFAULT_CONFIG, ...file, ...options }
 	if (!config.enabled) return
+	// Invalid or unset values normalize to the one-hour default here so the
+	// quota policy only ever sees a usable millisecond duration.
+	const rateLimitCooldownMs = resolveRateLimitCooldownMs(config.rate_limit_cooldown_seconds)
 	const agents = { ...file.agents, ...options.agents }
 	const resolvedAgents: Record<string, unknown> = {}
 	const normalizeModels = (value: unknown) => normalizeFallbackModelsField(value).map((model) => modelName(parseModelRef(model)))
@@ -258,7 +265,7 @@ export async function setupV2(ctx: Plugin.Context) {
 		const model = state.fallback.currentModel
 		if (!canonicalizeModelKey(model)) return
 		const headers = takeQuotaSignal(sessionID, state.requestKind ?? "primary", model)
-		const ttlMs = resolveQuotaCooldownMs(error, { headers })
+		const ttlMs = resolveQuotaCooldownMs(error, { headers, rateLimitCooldownMs })
 		if (ttlMs === undefined) return
 		state.cooldownRecordedToken = state.cooldownRequestID
 		const reason = getErrorMessage(error).slice(0, 500) || "quota/rate-limit failure"
